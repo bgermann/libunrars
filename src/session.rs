@@ -67,7 +67,13 @@ impl Write for ChunkWriter {
         self.ev_tx
             .send(Event::Chunk(buf.to_vec()))
             .map_err(|_| aborted())?;
-        match self.ack_rx.lock().unwrap().recv() {
+        // A poisoned lock means a panic already happened on the worker side;
+        // report the write as aborted instead of panicking a second time.
+        let ack = match self.ack_rx.lock() {
+            Ok(g) => g,
+            Err(_) => return Err(aborted()),
+        };
+        match ack.recv() {
             Ok(true) => Ok(buf.len()),
             _ => Err(aborted()),
         }
@@ -728,7 +734,7 @@ impl Handle {
     /// Opens following volumes for extraction (or full split listing).
     fn load_volumes(&mut self) -> Result<(), c_int> {
         let mut path = self.arc_name.clone();
-        while has_next_volume(self.archives.last().unwrap()) {
+        while self.archives.last().is_some_and(has_next_volume) {
             let text = String::from_utf8_lossy(&path).into_owned();
             let candidates = next_volume_names(&text);
             // Take the candidate that names an existing volume (the non-free
@@ -1230,18 +1236,35 @@ impl Handle {
         self.archives.len() == 1 && (self.members[idx].meta.is_directory || !self.solid)
     }
 
+    /// The worker thread started by `start_worker`, surfaced as an error rather
+    /// than a panic if that guarantee is ever broken.
+    fn worker_mut(&mut self) -> Result<&mut Worker, c_int> {
+        self.worker.as_mut().ok_or(ERAR_UNKNOWN)
+    }
+
+    /// How many members the worker has consumed, as an error if the worker is
+    /// unexpectedly absent.
+    fn worker_consumed(&self) -> Result<usize, c_int> {
+        self.worker.as_ref().map(|w| w.consumed).ok_or(ERAR_UNKNOWN)
+    }
+
     /// Brings the worker to `idx` (skipping earlier members) and applies `cmd` there.
     fn sync(&mut self, idx: usize, cmd: Cmd, sink: Option<&mut Sink>) -> Result<(), c_int> {
-        let ord = self.ordinal[idx].unwrap();
+        let Some(ord) = self.ordinal[idx] else {
+            // Service, redirect and split-fragment members have no worker-side
+            // counterpart, so there is nothing to synchronise.
+            return Ok(());
+        };
         if cmd == Cmd::Skip && self.skip_is_real(idx) && self.worker.is_none() {
             return Ok(());
         }
         self.start_worker()?;
-        while self.worker.as_ref().unwrap().consumed < ord {
-            let j = self.worker_index[self.worker.as_ref().unwrap().consumed];
+        while self.worker_consumed()? < ord {
+            let consumed = self.worker_consumed()?;
+            let j = *self.worker_index.get(consumed).ok_or(ERAR_UNKNOWN)?;
             self.step(j, Cmd::Skip, None)?;
         }
-        if self.worker.as_ref().unwrap().consumed > ord {
+        if self.worker_consumed()? > ord {
             return Ok(());
         }
         self.step(idx, cmd, sink)
@@ -1249,7 +1272,7 @@ impl Handle {
 
     fn step(&mut self, idx: usize, cmd: Cmd, mut sink: Option<&mut Sink>) -> Result<(), c_int> {
         let real_skip = self.skip_is_real(idx);
-        let w = self.worker.as_mut().unwrap();
+        let w = self.worker_mut()?;
         let first = match w.pending.take() {
             Some(e) => e,
             None if w.finished => Event::Done(Ok(())),
@@ -1268,7 +1291,9 @@ impl Handle {
                 });
             }
             Event::Failed(e) => return Err(self.process_error(&e)),
-            Event::Chunk(_) => unreachable!(),
+            // The worker always announces a member before streaming its
+            // chunks, so a chunk cannot arrive as the first event.
+            Event::Chunk(_) => return Err(ERAR_UNKNOWN),
         }
         if w.cmd_tx.send(cmd).is_err() {
             return Err(ERAR_UNKNOWN);
@@ -1279,7 +1304,7 @@ impl Handle {
         }
         self.abort_code = None;
         loop {
-            let w = self.worker.as_mut().unwrap();
+            let w = self.worker_mut()?;
             let ev = w
                 .ev_rx
                 .recv()
@@ -1287,44 +1312,50 @@ impl Handle {
             match ev {
                 Event::Chunk(data) => {
                     let mut ok = true;
-                    let limited = self.max_disk_write > 0
-                        && sink.as_deref().is_some_and(|s| s.file.is_some());
-                    if limited {
-                        let s = sink.as_deref_mut().unwrap();
-                        s.block.extend_from_slice(&data);
-                        while ok && s.block.len() >= DISK_BLOCK {
-                            let block: Vec<u8> = s.block.drain(..DISK_BLOCK).collect();
-                            ok = self.admit_block(s, &block);
+                    match sink.as_deref_mut() {
+                        // Disk-limited extraction buffers and admits in blocks.
+                        Some(s) if self.max_disk_write > 0 && s.file.is_some() => {
+                            s.block.extend_from_slice(&data);
+                            while ok && s.block.len() >= DISK_BLOCK {
+                                let block: Vec<u8> = s.block.drain(..DISK_BLOCK).collect();
+                                ok = self.admit_block(s, &block);
+                            }
                         }
-                    } else {
-                        if let Some(f) = sink.as_deref_mut().and_then(|s| s.file.as_mut()) {
-                            if f.write_all(&data).is_err() {
-                                self.abort_code = Some(ERAR_EWRITE);
+                        Some(s) => {
+                            if let Some(f) = s.file.as_mut() {
+                                if f.write_all(&data).is_err() {
+                                    self.abort_code = Some(ERAR_EWRITE);
+                                    ok = false;
+                                }
+                            }
+                            if let Some(m) = s.memory.as_mut() {
+                                m.extend_from_slice(&data);
+                            }
+                            if ok && !s.quiet && !self.report_data(&data) {
+                                self.abort_code = Some(ERAR_UNKNOWN);
                                 ok = false;
                             }
                         }
-                        if let Some(m) = sink.as_deref_mut().and_then(|s| s.memory.as_mut()) {
-                            m.extend_from_slice(&data);
-                        }
-                        if ok
-                            && !sink.as_deref().is_some_and(|s| s.quiet)
-                            && !self.report_data(&data)
-                        {
-                            self.abort_code = Some(ERAR_UNKNOWN);
-                            ok = false;
+                        // Solid archives stream chunks even while skipping, with
+                        // no sink; report them all the same as above.
+                        None => {
+                            if !self.report_data(&data) {
+                                self.abort_code = Some(ERAR_UNKNOWN);
+                                ok = false;
+                            }
                         }
                     }
-                    let _ = self.worker.as_ref().unwrap().ack_tx.send(ok);
+                    let _ = self.worker_mut()?.ack_tx.send(ok);
                 }
                 Event::Member => {
-                    self.worker.as_mut().unwrap().pending = Some(Event::Member);
+                    self.worker_mut()?.pending = Some(Event::Member);
                     return self.flush_block(sink);
                 }
                 Event::Failed(e) => {
                     return Err(self.abort_code.unwrap_or_else(|| self.process_error(&e)))
                 }
                 Event::Done(r) => {
-                    let w = self.worker.as_mut().unwrap();
+                    let w = self.worker_mut()?;
                     w.finished = true;
                     r.map_err(|e| self.abort_code.unwrap_or_else(|| self.process_error(&e)))?;
                     return self.flush_block(sink);
