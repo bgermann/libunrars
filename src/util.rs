@@ -10,7 +10,10 @@ pub fn wide_decode(units: &[wchar]) -> String {
 
 #[cfg(not(windows))]
 pub fn wide_decode(units: &[wchar]) -> String {
-    units.iter().map(|&c| char::from_u32(c).unwrap_or('\u{fffd}')).collect()
+    units
+        .iter()
+        .map(|&c| char::from_u32(c).unwrap_or('\u{fffd}'))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -48,7 +51,12 @@ fn trailing_digits(s: &str) -> Option<(&str, u64, usize)> {
     if i == bytes.len() {
         return None;
     }
-    let head = &s[..s.floor_char_boundary(i)];
+    // `i` can land inside a multi-byte character, so walk back to its start.
+    let mut head_end = i;
+    while !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let head = &s[..head_end];
     let digits = &bytes[i..];
     let n: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
     Some((head, n, digits.len()))
@@ -102,9 +110,14 @@ pub fn next_volume_names(name: &str) -> Vec<String> {
 
     // "name.r00" ... "name.r99" ... "name.s00": two digits plus a leading letter.
     let b = ext.as_bytes();
-    if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1].is_ascii_digit() && b[2].is_ascii_digit() {
+    if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1].is_ascii_digit() && b[2].is_ascii_digit()
+    {
         let n = (b[1] - b'0') * 10 + (b[2] - b'0');
-        let (letter, n) = if n == 99 { (b[0] + 1, 0) } else { (b[0], n + 1) };
+        let (letter, n) = if n == 99 {
+            (b[0] + 1, 0)
+        } else {
+            (b[0], n + 1)
+        };
         out.push(format!("{stem}.{}{:02}", letter as char, n));
         return out;
     }
@@ -139,7 +152,11 @@ pub fn map_error(e: &rars::Error, opening: bool) -> c_int {
             }
         }
         K::UnsupportedFormat => {
-            if opening && matches!(e.root_cause(), rars::Error::UnsupportedSignature | rars::Error::TooShort)
+            if opening
+                && matches!(
+                    e.root_cause(),
+                    rars::Error::UnsupportedSignature | rars::Error::TooShort
+                )
             {
                 ERAR_BAD_ARCHIVE
             } else {
@@ -176,19 +193,30 @@ mod tests {
 
     #[test]
     fn volume_names() {
-        assert_eq!(next_volume_name("a.part1.rar").as_deref(), Some("a.part2.rar"));
-        assert_eq!(next_volume_name("a.part09.rar").as_deref(), Some("a.part10.rar"));
+        assert_eq!(
+            next_volume_name("a.part1.rar").as_deref(),
+            Some("a.part2.rar")
+        );
+        assert_eq!(
+            next_volume_name("a.part09.rar").as_deref(),
+            Some("a.part10.rar")
+        );
         assert_eq!(next_volume_name("a.rar").as_deref(), Some("a.r00"));
         assert_eq!(next_volume_name("a.r00").as_deref(), Some("a.r01"));
         assert_eq!(next_volume_name("a.r99").as_deref(), Some("a.s00"));
         assert_eq!(next_volume_name("a.001").as_deref(), Some("a.002"));
         // RAR 5 embedded-number naming: "name1.rar" continues with "name2.rar".
-        assert_eq!(next_volume_name("stored_volume_0.rar").as_deref(), Some("stored_volume_1.rar"));
+        assert_eq!(
+            next_volume_name("stored_volume_0.rar").as_deref(),
+            Some("stored_volume_1.rar")
+        );
         assert_eq!(next_volume_name("vol09.rar").as_deref(), Some("vol10.rar"));
         // The classic ".rar" → ".r00" fallback stays available for names that
         // do not end in a number and as a last resort for numbered names.
-        assert_eq!(next_volume_names("stored_volume_0.rar"),
-                   ["stored_volume_1.rar", "stored_volume_0.r00"]);
+        assert_eq!(
+            next_volume_names("stored_volume_0.rar"),
+            ["stored_volume_1.rar", "stored_volume_0.r00"]
+        );
         assert_eq!(next_volume_names("archive.rar"), ["archive.r00"]);
         assert_eq!(next_volume_name("lower.rar").as_deref(), Some("lower.r00"));
         assert_eq!(next_volume_name("UPPER.RAR").as_deref(), Some("UPPER.R00"));

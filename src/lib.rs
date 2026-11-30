@@ -1,25 +1,39 @@
 //! libunrar-compatible C ABI implemented on top of the `rars` crate.
-#![allow(clippy::missing_safety_doc)]
+//!
+//! # Safety
+//! Every `unsafe fn` here is an FFI boundary exposed to C, or a helper only
+//! reachable from one. Each carries a `# Safety` contract describing the
+//! validity of the raw pointers it touches.
 
 pub mod abi;
 mod session;
 mod util;
 
 use abi::*;
-use util::{wide_decode, wide_encode};
 use session::{Handle, Header};
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{addr_of, addr_of_mut};
+use util::{wide_decode, wide_encode};
 
 fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
 }
 
+/// Reads a NUL-terminated byte string without copying.
+///
+/// # Safety
+/// `p` must be null, or point to an array of `c_char`s that is readable and
+/// terminated by a zero byte within a bounded distance of `p`.
 unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
     (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_bytes())
 }
 
+/// Reads a NUL-terminated wide string and converts it to UTF-8.
+///
+/// # Safety
+/// `p` must be null, or point to an array of `wchar`s that is readable and
+/// terminated by a zero unit within a bounded distance of `p`.
 unsafe fn wide_to_utf8(p: *const wchar) -> Option<Vec<u8>> {
     if p.is_null() {
         return None;
@@ -27,7 +41,8 @@ unsafe fn wide_to_utf8(p: *const wchar) -> Option<Vec<u8>> {
     let mut units = Vec::new();
     let mut i = 0;
     loop {
-        let c = p.add(i).read();
+        // SAFETY: `p` is readable through its terminator (see the contract).
+        let c = unsafe { p.add(i).read() };
         if c == 0 {
             break;
         }
@@ -37,6 +52,12 @@ unsafe fn wide_to_utf8(p: *const wchar) -> Option<Vec<u8>> {
     Some(wide_decode(&units).into_bytes())
 }
 
+/// Writes a NUL-terminated byte string into `dst`, truncating to `cap` bytes
+/// at a UTF-8 character boundary.
+///
+/// # Safety
+/// `dst` must point to a writable buffer of at least `cap` bytes and `cap`
+/// must be non-zero.
 unsafe fn put_narrow(dst: *mut c_char, cap: usize, src: &[u8]) {
     let mut n = src.len().min(cap - 1);
     if let Ok(s) = std::str::from_utf8(src) {
@@ -44,10 +65,17 @@ unsafe fn put_narrow(dst: *mut c_char, cap: usize, src: &[u8]) {
             n -= 1;
         }
     }
+    // SAFETY: `dst` has `cap` writable bytes and `n < cap`, so both the copy
+    // and the terminator write land inside it.
     std::ptr::copy_nonoverlapping(src.as_ptr() as *const c_char, dst, n);
     dst.add(n).write(0);
 }
 
+/// Writes a NUL-terminated wide string into `dst`, truncating at `cap` units.
+///
+/// # Safety
+/// `dst` must point to a writable buffer of at least `cap` units and `cap`
+/// must be non-zero.
 unsafe fn put_wide(dst: *mut wchar, cap: usize, src: &[u8]) {
     let mut n = 0;
     for ch in String::from_utf8_lossy(src).chars() {
@@ -56,6 +84,7 @@ unsafe fn put_wide(dst: *mut wchar, cap: usize, src: &[u8]) {
         if n + units.len() >= cap {
             break;
         }
+        // SAFETY: `dst` has `cap` writable units and each write is at `n < cap`.
         for &u in units.iter() {
             dst.add(n).write(u);
             n += 1;
@@ -67,19 +96,38 @@ unsafe fn put_wide(dst: *mut wchar, cap: usize, src: &[u8]) {
 // RAR 3.x stores Unicode comments as UTF-16LE without a marker, so detect
 // them by the high bytes being mostly zero and normalise to UTF-8.
 fn comment_utf8(c: Vec<u8>) -> Vec<u8> {
-    let c = c.strip_prefix(&[0xff, 0xfe][..]).map(<[u8]>::to_vec).unwrap_or(c);
-    if c.len() < 2 || c.len() % 2 != 0 {
+    let c = c
+        .strip_prefix(&[0xff, 0xfe][..])
+        .map(<[u8]>::to_vec)
+        .unwrap_or(c);
+    if c.len() < 2 || !c.len().is_multiple_of(2) {
         return c;
     }
     let zeros = c.chunks_exact(2).filter(|p| p[1] == 0).count();
     if zeros * 4 < (c.len() / 2) * 3 {
         return c;
     }
-    let units: Vec<u16> = c.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+    let units: Vec<u16> = c
+        .chunks_exact(2)
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .collect();
     String::from_utf16_lossy(&units).into_bytes()
 }
 
-unsafe fn fill_comment(h: &Handle, buf: *mut c_char, size: u32, out_size: *mut u32, out_state: *mut u32) {
+/// Fills the caller's narrow comment buffer and reports how much was written.
+///
+/// # Safety
+/// `buf` must be null or a writable buffer of `size` bytes; `out_size` and
+/// `out_state` must be writable `u32` locations.
+unsafe fn fill_comment(
+    h: &Handle,
+    buf: *mut c_char,
+    size: u32,
+    out_size: *mut u32,
+    out_state: *mut u32,
+) {
+    // SAFETY: `out_size`/`out_state` are writable per the contract; `buf` is
+    // only touched when non-null with a positive `size`.
     out_size.write_unaligned(0);
     out_state.write_unaligned(0);
     if buf.is_null() || size == 0 {
@@ -88,30 +136,55 @@ unsafe fn fill_comment(h: &Handle, buf: *mut c_char, size: u32, out_size: *mut u
     match h.comment().map(|c| c.map(comment_utf8)) {
         Ok(Some(c)) => {
             let n = c.len().min(size as usize - 1);
+            // SAFETY: `buf` has `size` bytes, `n < size`, so the copy and the
+            // terminator write stay in bounds; see the function contract.
             std::ptr::copy_nonoverlapping(c.as_ptr() as *const c_char, buf, n);
             buf.add(n).write(0);
+            // SAFETY: `out_size`/`out_state` are writable per the contract.
             out_size.write_unaligned(n as u32 + 1);
-            out_state.write_unaligned(if n < c.len() { ERAR_SMALL_BUF as u32 } else { 1 });
+            out_state.write_unaligned(if n < c.len() {
+                ERAR_SMALL_BUF as u32
+            } else {
+                1
+            });
         }
         Ok(None) => {}
         Err(code) => out_state.write_unaligned(code as u32),
     }
 }
 
-unsafe fn fill_comment_wide(h: &Handle, buf: *mut wchar, size: u32, out_size: *mut u32, out_state: *mut u32) {
+/// Fills the caller's wide comment buffer and reports how much was written.
+///
+/// # Safety
+/// `buf` must be null or a writable buffer of `size` wide units; `out_size`
+/// and `out_state` must be writable `u32` locations.
+unsafe fn fill_comment_wide(
+    h: &Handle,
+    buf: *mut wchar,
+    size: u32,
+    out_size: *mut u32,
+    out_state: *mut u32,
+) {
+    // SAFETY: `out_size`/`out_state` are writable per the contract.
     out_size.write_unaligned(0);
     out_state.write_unaligned(0);
+    if buf.is_null() || size == 0 {
+        return;
+    }
     match h.comment().map(|c| c.map(comment_utf8)) {
         Ok(Some(c)) => {
+            // SAFETY: `buf` is a writable buffer of `size (>= 1)` units.
             put_wide(buf, size as usize, &c);
             let mut n = 0;
-            while buf.add(n).read() != 0 {
+            // SAFETY: `put_wide` wrote a terminator at `n < size`.
+            while unsafe { buf.add(n).read() } != 0 {
                 n += 1;
             }
             let full: usize = String::from_utf8_lossy(&c)
                 .chars()
                 .map(|ch| wide_encode(ch, &mut [0 as wchar; 2]).len())
                 .sum();
+            // SAFETY: `out_size`/`out_state` are writable per the contract.
             out_size.write_unaligned(n as u32 + 1);
             out_state.write_unaligned(if n < full { ERAR_SMALL_BUF as u32 } else { 1 });
         }
@@ -120,7 +193,7 @@ unsafe fn fill_comment_wide(h: &Handle, buf: *mut wchar, size: u32, out_size: *m
     }
 }
 
-unsafe fn do_open(
+fn do_open(
     name: Vec<u8>,
     mode: u32,
     callback: UNRARCALLBACK,
@@ -130,6 +203,12 @@ unsafe fn do_open(
     Handle::open(name, mode, callback, user, op_flags, None).map(Box::new)
 }
 
+/// Opens an archive (classic narrow-name entry point).
+///
+/// # Safety
+/// `d` must be a valid, writable pointer to a `RAROpenArchiveData` whose
+/// `ArcName` is a null or NUL-terminated C string, and whose comment fields
+/// describe a valid writable buffer when `CmtBufSize` is non-zero.
 #[no_mangle]
 pub unsafe extern "system" fn RAROpenArchive(d: *mut RAROpenArchiveData) -> *mut c_void {
     guard(std::ptr::null_mut(), || {
@@ -160,6 +239,13 @@ pub unsafe extern "system" fn RAROpenArchive(d: *mut RAROpenArchiveData) -> *mut
     })
 }
 
+/// Opens an archive, preferring the wide name and reading callback setup.
+///
+/// # Safety
+/// `d` must be a valid, writable pointer to a `RAROpenArchiveDataEx`; its
+/// `ArcName`/`ArcNameW` must be null or NUL-terminated, its `Callback` a valid
+/// closure for the call whenever present, and its comment fields a valid
+/// writable buffer when a positive size is given.
 #[no_mangle]
 pub unsafe extern "system" fn RAROpenArchiveEx(d: *mut RAROpenArchiveDataEx) -> *mut c_void {
     guard(std::ptr::null_mut(), || {
@@ -177,8 +263,7 @@ pub unsafe extern "system" fn RAROpenArchiveEx(d: *mut RAROpenArchiveDataEx) -> 
         let user = addr_of!((*d).UserData).read_unaligned();
         match do_open(name, (*d).OpenMode, callback, user, (*d).OpFlags) {
             Ok(mut h) => {
-                h.max_disk_write =
-                    u64::from(addr_of!((*d).MaxDiskWrite).read_unaligned()) << 20;
+                h.max_disk_write = u64::from(addr_of!((*d).MaxDiskWrite).read_unaligned()) << 20;
                 addr_of_mut!((*d).OpenResult).write_unaligned(0);
                 addr_of_mut!((*d).Flags).write_unaligned(h.open_flags());
                 if !(*d).CmtBufW.is_null() && (*d).CmtBufSize > 0 {
@@ -208,13 +293,20 @@ pub unsafe extern "system" fn RAROpenArchiveEx(d: *mut RAROpenArchiveDataEx) -> 
     })
 }
 
+/// Closes an archive returned by a `RAROpen*` function and frees it.
+///
+/// # Safety
+/// `handle` must be null or a pointer previously returned by `RAROpenArchive`
+/// or `RAROpenArchiveEx` that has not already been passed here.
 #[no_mangle]
 pub unsafe extern "system" fn RARCloseArchive(handle: *mut c_void) -> c_int {
     guard(ERAR_UNKNOWN, || {
         if handle.is_null() {
             return ERAR_ECLOSE;
         }
-        drop(Box::from_raw(handle as *mut Handle));
+        // SAFETY: `handle` is a `Box` leak from `RAROpen*` taken exactly once;
+        // callers must not use it again (see function contract).
+        drop(unsafe { Box::from_raw(handle as *mut Handle) });
         ERAR_SUCCESS
     })
 }
@@ -235,12 +327,23 @@ macro_rules! common_header_fields {
     }};
 }
 
+/// Fills a classic `RARHeaderData` the way libunrar's `RARReadHeader` does.
+///
+/// # Safety
+/// `d` must point to a valid, writable `RARHeaderData` of the expected size;
+/// `arc` and `h` are ordinary `&[u8]`/`&Header` values.
 unsafe fn fill_header(d: *mut RARHeaderData, arc: &[u8], h: &Header) {
     put_narrow(addr_of_mut!((*d).ArcName) as *mut c_char, 260, arc);
     put_narrow(addr_of_mut!((*d).FileName) as *mut c_char, 260, &h.name);
     common_header_fields!(d, h);
 }
 
+/// Fills an extended `RARHeaderDataEx`, mirroring `RARReadHeaderEx`.
+///
+/// # Safety
+/// `d` must point to a valid, writable `RARHeaderDataEx` of the expected
+/// size; its `RedirName`/`ArcNameEx`/`FileNameEx` secondary buffers, when
+/// non-null, must be writable for the sizes given alongside them.
 unsafe fn fill_header_ex(d: *mut RARHeaderDataEx, arc: &[u8], h: &Header) {
     put_narrow(addr_of_mut!((*d).ArcName) as *mut c_char, 1024, arc);
     put_wide(addr_of_mut!((*d).ArcNameW) as *mut wchar, 1024, arc);
@@ -277,13 +380,20 @@ unsafe fn fill_header_ex(d: *mut RARHeaderDataEx, arc: &[u8], h: &Header) {
     }
 }
 
+/// Reads the next header into a classic `RARHeaderData`.
+///
+/// # Safety
+/// `handle` is a live handle from `RAROpen*` (or null); `d` must be a valid,
+/// writable `RARHeaderData`.
 #[no_mangle]
 pub unsafe extern "system" fn RARReadHeader(handle: *mut c_void, d: *mut RARHeaderData) -> c_int {
     guard(ERAR_UNKNOWN, || {
-        if handle.is_null() || d.is_null() {
+        if d.is_null() {
             return ERAR_UNKNOWN;
         }
-        let h = &mut *(handle as *mut Handle);
+        let Some(h) = Handle::from_raw_mut(handle) else {
+            return ERAR_UNKNOWN;
+        };
         match h.read_header() {
             Ok(hd) => {
                 fill_header(d, &h.arc_name, &hd);
@@ -294,13 +404,23 @@ pub unsafe extern "system" fn RARReadHeader(handle: *mut c_void, d: *mut RARHead
     })
 }
 
+/// Reads the next header into an extended `RARHeaderDataEx`.
+///
+/// # Safety
+/// `handle` is a live handle from `RAROpen*` (or null); `d` must be a valid,
+/// writable `RARHeaderDataEx`.
 #[no_mangle]
-pub unsafe extern "system" fn RARReadHeaderEx(handle: *mut c_void, d: *mut RARHeaderDataEx) -> c_int {
+pub unsafe extern "system" fn RARReadHeaderEx(
+    handle: *mut c_void,
+    d: *mut RARHeaderDataEx,
+) -> c_int {
     guard(ERAR_UNKNOWN, || {
-        if handle.is_null() || d.is_null() {
+        if d.is_null() {
             return ERAR_UNKNOWN;
         }
-        let h = &mut *(handle as *mut Handle);
+        let Some(h) = Handle::from_raw_mut(handle) else {
+            return ERAR_UNKNOWN;
+        };
         match h.read_header() {
             Ok(hd) => {
                 fill_header_ex(d, &h.arc_name, &hd);
@@ -311,6 +431,11 @@ pub unsafe extern "system" fn RARReadHeaderEx(handle: *mut c_void, d: *mut RARHe
     })
 }
 
+/// Processes (extracts, tests or skips) the current header.
+///
+/// # Safety
+/// `handle` is a live handle from `RAROpen*` (or null); `dest_path` and
+/// `dest_name` must be null or NUL-terminated C strings.
 #[no_mangle]
 pub unsafe extern "system" fn RARProcessFile(
     handle: *mut c_void,
@@ -319,14 +444,18 @@ pub unsafe extern "system" fn RARProcessFile(
     dest_name: *mut c_char,
 ) -> c_int {
     guard(ERAR_UNKNOWN, || {
-        if handle.is_null() {
+        let Some(h) = Handle::from_raw_mut(handle) else {
             return ERAR_UNKNOWN;
-        }
-        let h = &mut *(handle as *mut Handle);
+        };
         h.process_file(op, cstr_bytes(dest_path), cstr_bytes(dest_name))
     })
 }
 
+/// Wide-name variant of `RARProcessFile`.
+///
+/// # Safety
+/// `handle` is a live handle from `RAROpen*` (or null); `dest_path` and
+/// `dest_name` must be null or NUL-terminated wide strings.
 #[no_mangle]
 pub unsafe extern "system" fn RARProcessFileW(
     handle: *mut c_void,
@@ -335,48 +464,69 @@ pub unsafe extern "system" fn RARProcessFileW(
     dest_name: *mut wchar,
 ) -> c_int {
     guard(ERAR_UNKNOWN, || {
-        if handle.is_null() {
+        let Some(h) = Handle::from_raw_mut(handle) else {
             return ERAR_UNKNOWN;
-        }
-        let h = &mut *(handle as *mut Handle);
+        };
         let (p, n) = (wide_to_utf8(dest_path), wide_to_utf8(dest_name));
         h.process_file(op, p.as_deref(), n.as_deref())
     })
 }
 
+/// Registers the main progress/callback closure.
+///
+/// # Safety
+/// `handle` is a live handle from `RAROpen*` (or null); `cb` is stored and
+/// later called with `user`, so it must remain valid for the handle's lifetime.
 #[no_mangle]
 pub unsafe extern "system" fn RARSetCallback(handle: *mut c_void, cb: UNRARCALLBACK, user: LPARAM) {
     guard((), || {
-        if let Some(h) = (handle as *mut Handle).as_mut() {
+        if let Some(h) = Handle::from_raw_mut(handle) {
             h.callback = cb;
             h.user_data = user;
         }
     })
 }
 
+/// Registers the change-volume handler.
+///
+/// # Safety
+/// `handle` is a live handle from `RAROpen*` (or null); `p` must remain valid
+/// for the handle's lifetime.
 #[no_mangle]
 pub unsafe extern "system" fn RARSetChangeVolProc(handle: *mut c_void, p: CHANGEVOLPROC) {
     guard((), || {
-        if let Some(h) = (handle as *mut Handle).as_mut() {
+        if let Some(h) = Handle::from_raw_mut(handle) {
             h.change_vol = p;
         }
     })
 }
 
+/// Registers the data-delivery handler.
+///
+/// # Safety
+/// `handle` is a live handle from `RAROpen*` (or null); `p` must remain valid
+/// for the handle's lifetime.
 #[no_mangle]
 pub unsafe extern "system" fn RARSetProcessDataProc(handle: *mut c_void, p: PROCESSDATAPROC) {
     guard((), || {
-        if let Some(h) = (handle as *mut Handle).as_mut() {
+        if let Some(h) = Handle::from_raw_mut(handle) {
             h.process_data = p;
         }
     })
 }
 
+/// Sets the decryption password.
+///
+/// # Safety
+/// `handle` is a live handle from `RAROpen*` (or null); `password` must be
+/// null or a NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "system" fn RARSetPassword(handle: *mut c_void, password: *mut c_char) {
     guard((), || {
-        if let Some(h) = (handle as *mut Handle).as_mut() {
-            h.password = cstr_bytes(password).filter(|p| !p.is_empty()).map(<[u8]>::to_vec);
+        if let Some(h) = Handle::from_raw_mut(handle) {
+            h.password = cstr_bytes(password)
+                .filter(|p| !p.is_empty())
+                .map(<[u8]>::to_vec);
         }
     })
 }

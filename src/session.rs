@@ -9,10 +9,10 @@ use rars::{
     ArchiveReadOptions, ExtractionDecision, ExtractionErrorAction, StoredTimestamp, Timestamp,
 };
 use std::io::{BufWriter, Write};
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -63,8 +63,10 @@ impl Write for ChunkWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        let aborted = || std::io::Error::new(std::io::ErrorKind::Other, "extraction aborted");
-        self.ev_tx.send(Event::Chunk(buf.to_vec())).map_err(|_| aborted())?;
+        let aborted = || std::io::Error::other("extraction aborted");
+        self.ev_tx
+            .send(Event::Chunk(buf.to_vec()))
+            .map_err(|_| aborted())?;
         match self.ack_rx.lock().unwrap().recv() {
             Ok(true) => Ok(buf.len()),
             _ => Err(aborted()),
@@ -83,15 +85,20 @@ fn worker_main(
     cmd_rx: Receiver<Cmd>,
     ack_rx: Receiver<bool>,
 ) {
-    let options =
-        ArchiveReadOptions::with_optional_password(password.as_deref()).with_rar50_buffered_decode_limit(0);
+    let options = ArchiveReadOptions::with_optional_password(password.as_deref())
+        .with_rar50_buffered_decode_limit(0);
     let ack_rx = Arc::new(Mutex::new(ack_rx));
     let ask = |ev_tx: &Sender<Event>| -> rars::Result<Cmd> {
-        ev_tx.send(Event::Member).map_err(|_| rars::Error::Cancelled)?;
+        ev_tx
+            .send(Event::Member)
+            .map_err(|_| rars::Error::Cancelled)?;
         cmd_rx.recv().map_err(|_| rars::Error::Cancelled)
     };
     let writer = |ev_tx: &Sender<Event>| -> Box<dyn Write> {
-        Box::new(ChunkWriter { ev_tx: ev_tx.clone(), ack_rx: ack_rx.clone() })
+        Box::new(ChunkWriter {
+            ev_tx: ev_tx.clone(),
+            ack_rx: ack_rx.clone(),
+        })
     };
     let result = if archives.len() == 1 {
         let err_tx = ev_tx.clone();
@@ -305,11 +312,7 @@ impl std::io::Seek for Completed {
 
 /// Walks the block chain of a RAR 1.5-4.x archive and returns the offset at
 /// which the (possibly truncated) chain stops, and whether a header was cut.
-fn legacy_end_of_blocks(
-    file: &mut std::fs::File,
-    len: u64,
-    verify: bool,
-) -> Option<(u64, bool)> {
+fn legacy_end_of_blocks(file: &mut std::fs::File, len: u64, verify: bool) -> Option<(u64, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut pos = 7u64;
     loop {
@@ -468,6 +471,21 @@ fn open_path(path: &Path, password: Option<&[u8]>) -> rars::Result<(Archive, u8)
 }
 
 impl Handle {
+    /// Reborrows a raw `RAR*` API handle as `&mut Handle`.
+    ///
+    /// This is the only place a raw handle pointer from the C ABI is turned
+    /// back into a Rust reference, so its contract lives here rather than at
+    /// every call site.
+    ///
+    /// # Safety
+    /// `p` must be null, or a pointer previously returned by `open` (via
+    /// `Box::into_raw`) that has not yet been consumed by the destructor path
+    /// in `close`. It is returned null-checked, exactly like `RARCloseArchive`
+    /// checks the same pointer.
+    pub(crate) unsafe fn from_raw_mut<'a>(p: *mut c_void) -> Option<&'a mut Handle> {
+        (p as *mut Handle).as_mut()
+    }
+
     /// Opens the first volume, asking for a password if headers are encrypted.
     pub fn open(
         name: Vec<u8>,
@@ -533,7 +551,9 @@ impl Handle {
                     self.no_main = cut == 2;
                     break a;
                 }
-                Err(e) if e.kind() == rars::ErrorKind::PasswordRequired && self.password.is_none() => {
+                Err(e)
+                    if e.kind() == rars::ErrorKind::PasswordRequired && self.password.is_none() =>
+                {
                     if !ask || !self.ask_password() {
                         return Err(ERAR_MISSING_PASSWORD);
                     }
@@ -598,11 +618,20 @@ impl Handle {
     }
 
     fn ask_password(&mut self) -> bool {
-        let Some(cb) = self.callback else { return false };
+        let Some(cb) = self.callback else {
+            return false;
+        };
         const CAP: usize = 128;
         let mut wide = [0u32; CAP];
+        // SAFETY: `wide` is a caller-owned stack buffer that remains in scope
+        // for the whole call; a conforming callback NUL-terminates within it.
         let r = unsafe {
-            cb(UCM_NEEDPASSWORDW, self.user_data, wide.as_mut_ptr() as LPARAM, CAP as LPARAM)
+            cb(
+                UCM_NEEDPASSWORDW,
+                self.user_data,
+                wide.as_mut_ptr() as LPARAM,
+                CAP as LPARAM,
+            )
         };
         let mut pw: Option<Vec<u8>> = None;
         if r != -1 && wide[0] != 0 {
@@ -614,8 +643,15 @@ impl Handle {
             pw = Some(s.into_bytes());
         } else if r != -1 {
             let mut buf = [0u8; CAP * 4];
+            // SAFETY: as above; `buf` is in scope for the whole call and can
+            // hold an 8-bit password up to CAP bytes plus its terminator.
             let r = unsafe {
-                cb(UCM_NEEDPASSWORD, self.user_data, buf.as_mut_ptr() as LPARAM, CAP as LPARAM)
+                cb(
+                    UCM_NEEDPASSWORD,
+                    self.user_data,
+                    buf.as_mut_ptr() as LPARAM,
+                    CAP as LPARAM,
+                )
             };
             if r != -1 && buf[0] != 0 {
                 let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -636,34 +672,51 @@ impl Handle {
         let mut buf = vec![0u8; NM];
         let n = path.len().min(NM - 1);
         buf[..n].copy_from_slice(&path[..n]);
-        let ok = unsafe {
-            if let Some(cb) = self.callback {
-                // As in libunrar, offer the wide message first; a client that
-                // rejects it (-1) refuses the volume, otherwise the narrow one follows.
-                let mut wide: Vec<wchar> = String::from_utf8_lossy(&buf[..n])
-                    .chars()
-                    .flat_map(|c| {
-                        let mut b = [0; 2];
-                        wide_encode(c, &mut b).to_vec()
-                    })
-                    .collect();
-                wide.resize(wide.len().max(NM) , 0);
-                let wide_ok = cb(UCM_CHANGEVOLUMEW, self.user_data, wide.as_mut_ptr() as LPARAM, mode as LPARAM) != -1;
-                if wide_ok && mode == RAR_VOL_ASK {
-                    let len = wide.iter().position(|&c| c == 0).unwrap_or(NM);
-                    let new = wide_decode(&wide[..len]).into_bytes();
-                    if new != buf[..n] {
-                        buf.fill(0);
-                        let m = new.len().min(NM - 1);
-                        buf[..m].copy_from_slice(&new[..m]);
-                    }
+        let ok = if let Some(cb) = self.callback {
+            // As in libunrar, offer the wide message first; a client that
+            // rejects it (-1) refuses the volume, otherwise the narrow one follows.
+            let mut wide: Vec<wchar> = String::from_utf8_lossy(&buf[..n])
+                .chars()
+                .flat_map(|c| {
+                    let mut b = [0; 2];
+                    wide_encode(c, &mut b).to_vec()
+                })
+                .collect();
+            wide.resize(wide.len().max(NM), 0);
+            // SAFETY: `wide` is a live, writable buffer that stays valid until
+            // the callback returns; `user_data` and `mode` are plain values.
+            let wide_ok = (unsafe {
+                cb(
+                    UCM_CHANGEVOLUMEW,
+                    self.user_data,
+                    wide.as_mut_ptr() as LPARAM,
+                    mode as LPARAM,
+                )
+            }) != -1;
+            if wide_ok && mode == RAR_VOL_ASK {
+                let len = wide.iter().position(|&c| c == 0).unwrap_or(NM);
+                let new = wide_decode(&wide[..len]).into_bytes();
+                if new != buf[..n] {
+                    buf.fill(0);
+                    let m = new.len().min(NM - 1);
+                    buf[..m].copy_from_slice(&new[..m]);
                 }
-                wide_ok && cb(UCM_CHANGEVOLUME, self.user_data, buf.as_mut_ptr() as LPARAM, mode as LPARAM) != -1
-            } else if let Some(p) = self.change_vol {
-                p(buf.as_mut_ptr() as *mut c_char, mode) != 0
-            } else {
-                mode != RAR_VOL_ASK
             }
+            // SAFETY: `buf` is a live, writable buffer valid for the call.
+            wide_ok
+                && (unsafe {
+                    cb(
+                        UCM_CHANGEVOLUME,
+                        self.user_data,
+                        buf.as_mut_ptr() as LPARAM,
+                        mode as LPARAM,
+                    )
+                }) != -1
+        } else if let Some(p) = self.change_vol {
+            // SAFETY: `buf` is a live, NUL-terminatable buffer valid for the call.
+            unsafe { p(buf.as_mut_ptr() as *mut c_char, mode) != 0 }
+        } else {
+            mode != RAR_VOL_ASK
         };
         if ok && mode == RAR_VOL_ASK {
             let n = buf.iter().position(|&b| b == 0).unwrap_or(NM);
@@ -701,8 +754,9 @@ impl Handle {
                         self.cut_tail |= cut == 1;
                         break a;
                     }
-                    Err(e) if e.kind() == rars::ErrorKind::PasswordRequired
-                        && self.password.is_none() =>
+                    Err(e)
+                        if e.kind() == rars::ErrorKind::PasswordRequired
+                            && self.password.is_none() =>
                     {
                         if !self.ask_password() {
                             return Err(ERAR_MISSING_PASSWORD);
@@ -760,7 +814,9 @@ impl Handle {
                 }
                 Archive::Rar15To40(x) => {
                     for block in &x.blocks {
-                        let rars::rar15_40::Block::File(file) = block else { continue };
+                        let rars::rar15_40::Block::File(file) = block else {
+                            continue;
+                        };
                         physical.push(rars::ArchiveMemberRef::Rar15To40(file).to_owned());
                         service_flags.push(false);
                         flags.push(Some(file.block.flags));
@@ -787,14 +843,24 @@ impl Handle {
                     || (i == 0 && self.open_mode == RAR_OM_EXTRACT)
             })
             .collect();
-        let pick = |v: &[ArchiveMember]| -> Vec<ArchiveMember> {
-            v.iter().zip(&keep).filter(|(_, k)| **k).map(|(m, _)| m.clone()).collect()
-        };
-        self.headers = pick(&physical);
-        self.service =
-            service_flags.iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| *s).collect();
-        self.header_volume =
-            volume_of.iter().zip(&keep).filter(|(_, k)| **k).map(|(v, _)| *v).collect();
+        self.headers = physical
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(m, _)| m.clone())
+            .collect();
+        self.service = service_flags
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(s, _)| *s)
+            .collect();
+        self.header_volume = volume_of
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(v, _)| *v)
+            .collect();
         let list = self.open_mode == RAR_OM_LIST;
         self.header_end_volume = (0..physical.len())
             .filter(|&i| keep[i])
@@ -818,8 +884,12 @@ impl Handle {
                     self.header_end_volume[i].max(self.header_volume[i + 1]);
             }
         }
-        self.legacy_flags =
-            flags.iter().zip(&keep).filter(|(_, k)| **k).map(|(f, _)| *f).collect();
+        self.legacy_flags = flags
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(f, _)| *f)
+            .collect();
         self.members = self.headers.clone();
         if self.open_mode == RAR_OM_EXTRACT && self.archives.len() > 1 {
             let files = rars::volume_members(&self.archives).unwrap_or_default();
@@ -893,7 +963,11 @@ impl Handle {
         }
         self.ensure_loaded()?;
         let Some(_) = self.headers.get(self.cursor) else {
-            return Err(if self.cut_tail { ERAR_BAD_DATA } else { ERAR_END_ARCHIVE });
+            return Err(if self.cut_tail {
+                ERAR_BAD_DATA
+            } else {
+                ERAR_END_ARCHIVE
+            });
         };
         self.notify_volumes(self.header_volume[self.cursor]);
         let m = &self.headers[self.cursor];
@@ -911,7 +985,12 @@ impl Handle {
         self.open_mode == RAR_OM_EXTRACT
     }
 
-    pub fn process_file(&mut self, op: c_int, dest_path: Option<&[u8]>, dest_name: Option<&[u8]>) -> c_int {
+    pub fn process_file(
+        &mut self,
+        op: c_int,
+        dest_path: Option<&[u8]>,
+        dest_name: Option<&[u8]>,
+    ) -> c_int {
         let idx = self.current;
         let written = self.disk_written;
         let code = self.process_inner(op, dest_path, dest_name);
@@ -937,7 +1016,12 @@ impl Handle {
         code
     }
 
-    fn process_inner(&mut self, op: c_int, dest_path: Option<&[u8]>, dest_name: Option<&[u8]>) -> c_int {
+    fn process_inner(
+        &mut self,
+        op: c_int,
+        dest_path: Option<&[u8]>,
+        dest_name: Option<&[u8]>,
+    ) -> c_int {
         let Some(idx) = self.current.take() else {
             return ERAR_UNKNOWN;
         };
@@ -975,7 +1059,11 @@ impl Handle {
         };
 
         if member.meta.is_redirection {
-            return if op == RAR_EXTRACT { make_redirect(&member, &dest) } else { ERAR_SUCCESS };
+            return if op == RAR_EXTRACT {
+                make_redirect(&member, &dest)
+            } else {
+                ERAR_SUCCESS
+            };
         }
 
         if op != RAR_SKIP && member.meta.is_encrypted && self.password.is_none() {
@@ -1010,7 +1098,12 @@ impl Handle {
             if op == RAR_TEST {
                 // libunrar consumes the stored target without invoking the
                 // process-data callback for legacy link payloads.
-                let mut sink = Sink { file: None, block: Vec::new(), memory: None, quiet: true };
+                let mut sink = Sink {
+                    file: None,
+                    block: Vec::new(),
+                    memory: None,
+                    quiet: true,
+                };
                 return match self.sync(idx, Cmd::Extract, Some(&mut sink)) {
                     Ok(()) => ERAR_SUCCESS,
                     Err(c) => c,
@@ -1033,7 +1126,12 @@ impl Handle {
                 }
             }
         }
-        let mut sink = Sink { file: out, block: Vec::new(), memory: None, quiet: false };
+        let mut sink = Sink {
+            file: out,
+            block: Vec::new(),
+            memory: None,
+            quiet: false,
+        };
         let result = self.sync(idx, Cmd::Extract, Some(&mut sink));
         let mut code = match result {
             Ok(()) => ERAR_SUCCESS,
@@ -1060,7 +1158,12 @@ impl Handle {
     /// Legacy (RAR 1.5-4.x) Unix symlinks store the target as ordinary payload
     /// data. Collect it and create the link, matching libunrar's RAR_EXTRACT.
     fn extract_legacy_symlink(&mut self, idx: usize, member: &ArchiveMember, dest: &Path) -> c_int {
-        let mut sink = Sink { file: None, block: Vec::new(), memory: Some(Vec::new()), quiet: true };
+        let mut sink = Sink {
+            file: None,
+            block: Vec::new(),
+            memory: Some(Vec::new()),
+            quiet: true,
+        };
         if let Err(c) = self.sync(idx, Cmd::Extract, Some(&mut sink)) {
             return c;
         }
@@ -1070,7 +1173,9 @@ impl Handle {
         }
         let target = path_of(&target);
         let unsafe_target = target.is_absolute()
-            || target.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)));
+            || target
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)));
         if unsafe_target {
             return ERAR_EREFERENCE;
         }
@@ -1148,7 +1253,10 @@ impl Handle {
         let first = match w.pending.take() {
             Some(e) => e,
             None if w.finished => Event::Done(Ok(())),
-            None => w.ev_rx.recv().unwrap_or(Event::Done(Err(rars::Error::Cancelled))),
+            None => w
+                .ev_rx
+                .recv()
+                .unwrap_or(Event::Done(Err(rars::Error::Cancelled))),
         };
         match first {
             Event::Member => {}
@@ -1172,7 +1280,10 @@ impl Handle {
         self.abort_code = None;
         loop {
             let w = self.worker.as_mut().unwrap();
-            let ev = w.ev_rx.recv().unwrap_or(Event::Done(Err(rars::Error::Cancelled)));
+            let ev = w
+                .ev_rx
+                .recv()
+                .unwrap_or(Event::Done(Err(rars::Error::Cancelled)));
             match ev {
                 Event::Chunk(data) => {
                     let mut ok = true;
@@ -1195,7 +1306,10 @@ impl Handle {
                         if let Some(m) = sink.as_deref_mut().and_then(|s| s.memory.as_mut()) {
                             m.extend_from_slice(&data);
                         }
-                        if ok && !sink.as_deref().is_some_and(|s| s.quiet) && !self.report_data(&data) {
+                        if ok
+                            && !sink.as_deref().is_some_and(|s| s.quiet)
+                            && !self.report_data(&data)
+                        {
                             self.abort_code = Some(ERAR_UNKNOWN);
                             ok = false;
                         }
@@ -1206,7 +1320,9 @@ impl Handle {
                     self.worker.as_mut().unwrap().pending = Some(Event::Member);
                     return self.flush_block(sink);
                 }
-                Event::Failed(e) => return Err(self.abort_code.unwrap_or_else(|| self.process_error(&e))),
+                Event::Failed(e) => {
+                    return Err(self.abort_code.unwrap_or_else(|| self.process_error(&e)))
+                }
                 Event::Done(r) => {
                     let w = self.worker.as_mut().unwrap();
                     w.finished = true;
@@ -1253,15 +1369,23 @@ impl Handle {
     }
 
     fn report_data(&self, data: &[u8]) -> bool {
-        unsafe {
-            if let Some(cb) = self.callback {
-                cb(UCM_PROCESSDATA, self.user_data, data.as_ptr() as LPARAM, data.len() as LPARAM)
-                    != -1
-            } else if let Some(p) = self.process_data {
-                p(data.as_ptr() as *mut u8, data.len() as c_int) != 0
-            } else {
-                true
-            }
+        if let Some(cb) = self.callback {
+            // SAFETY: `data` is a live `&[u8]`; its pointer and length are
+            // valid for the duration of the callback.
+            (unsafe {
+                cb(
+                    UCM_PROCESSDATA,
+                    self.user_data,
+                    data.as_ptr() as LPARAM,
+                    data.len() as LPARAM,
+                )
+            }) != -1
+        } else if let Some(p) = self.process_data {
+            // SAFETY: `data` is a live `&[u8]`; its pointer is valid for the
+            // duration of the callback.
+            (unsafe { p(data.as_ptr() as *mut u8, data.len() as c_int) }) != 0
+        } else {
+            true
         }
     }
 }
@@ -1313,7 +1437,11 @@ fn symlink(target: &Path, dest: &Path, dir: bool) -> std::io::Result<()> {
 }
 
 fn make_redirect(m: &ArchiveMember, dest: &Path) -> c_int {
-    let ArchiveMemberDetail::Rar50Plus { redirection: Some(r), .. } = &m.detail else {
+    let ArchiveMemberDetail::Rar50Plus {
+        redirection: Some(r),
+        ..
+    } = &m.detail
+    else {
         return ERAR_SUCCESS;
     };
     if r.redirection_type != 1 && r.redirection_type != 2 {
@@ -1321,7 +1449,9 @@ fn make_redirect(m: &ArchiveMember, dest: &Path) -> c_int {
     }
     let target = path_of(&r.target_name);
     let unsafe_target = target.is_absolute()
-        || target.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)));
+        || target
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)));
     if unsafe_target {
         return ERAR_EREFERENCE;
     }
@@ -1390,7 +1520,12 @@ fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>, service: bool) -> H
         h.redir_type = 1;
     }
     match &m.detail {
-        ArchiveMemberDetail::Rar13 { method, unpack_version, file_checksum, .. } => {
+        ArchiveMemberDetail::Rar13 {
+            method,
+            unpack_version,
+            file_checksum,
+            ..
+        } => {
             let _ = unpack_version;
             h.host_os = 2;
             h.method = 0x30 + u32::from(*method);
@@ -1404,7 +1539,12 @@ fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>, service: bool) -> H
                 _ => 0,
             };
         }
-        ArchiveMemberDetail::Rar15To40 { method, unpack_version, crc32, .. } => {
+        ArchiveMemberDetail::Rar15To40 {
+            method,
+            unpack_version,
+            crc32,
+            ..
+        } => {
             h.host_os = match meta.host_os.unwrap_or(0) {
                 0 => 2,
                 n => n as u32,
@@ -1422,7 +1562,13 @@ fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>, service: bool) -> H
                 h.dict_kb = 64 << f;
             }
         }
-        ArchiveMemberDetail::Rar50Plus { compression_info: ci, crc32, redirection, hash, .. } => {
+        ArchiveMemberDetail::Rar50Plus {
+            compression_info: ci,
+            crc32,
+            redirection,
+            hash,
+            ..
+        } => {
             h.host_os = match meta.host_os {
                 Some(0) => 2,
                 Some(1) => 3,

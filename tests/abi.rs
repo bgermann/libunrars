@@ -13,14 +13,29 @@ fn scratch(name: &str) -> std::path::PathBuf {
 }
 
 fn payload() -> Vec<u8> {
-    (0..200_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect()
+    (0..200_000u32)
+        .flat_map(|i| (i % 251).to_le_bytes())
+        .collect()
 }
 
 fn build(format: ArchiveVersion, solid: bool, password: Option<&[u8]>) -> Vec<u8> {
-    let mut b = Builder::new(format).solid(solid).password(password.map(<[u8]>::to_vec));
-    b.add_bytes(b"one.bin".to_vec(), payload(), Some(rars::Timestamp::from_unix_seconds(1_600_000_000)), Some(0o100640)).unwrap();
-    b.add_bytes(b"dir/two.txt".to_vec(), b"second".to_vec(), Some(rars::Timestamp::from_unix_seconds(1_600_000_000)), Some(0o100644))
-        .unwrap();
+    let mut b = Builder::new(format)
+        .solid(solid)
+        .password(password.map(<[u8]>::to_vec));
+    b.add_bytes(
+        b"one.bin".to_vec(),
+        payload(),
+        Some(rars::Timestamp::from_unix_seconds(1_600_000_000)),
+        Some(0o100640),
+    )
+    .unwrap();
+    b.add_bytes(
+        b"dir/two.txt".to_vec(),
+        b"second".to_vec(),
+        Some(rars::Timestamp::from_unix_seconds(1_600_000_000)),
+        Some(0o100644),
+    )
+    .unwrap();
     b.to_bytes().unwrap()
 }
 
@@ -48,7 +63,11 @@ unsafe fn header(h: *mut c_void) -> Result<Box<RARHeaderDataEx>, i32> {
 
 fn name_of(hd: &RARHeaderDataEx) -> String {
     let n = hd.FileName;
-    let bytes: Vec<u8> = n.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    let bytes: Vec<u8> = n
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
     String::from_utf8(bytes).unwrap()
 }
 
@@ -110,7 +129,15 @@ fn extracts_every_format() {
                     continue;
                 }
                 names.push(name_of(&hd));
-                assert_eq!(RARProcessFile(h, RAR_EXTRACT, out_c.as_ptr() as *mut _, std::ptr::null_mut()), 0);
+                assert_eq!(
+                    RARProcessFile(
+                        h,
+                        RAR_EXTRACT,
+                        out_c.as_ptr() as *mut _,
+                        std::ptr::null_mut()
+                    ),
+                    0
+                );
             }
             assert_eq!(RARCloseArchive(h), 0);
             assert_eq!(names, ["one.bin", "dir/two.txt"]);
@@ -118,8 +145,18 @@ fn extracts_every_format() {
         assert_eq!(std::fs::read(out.join("one.bin")).unwrap(), payload());
         assert_eq!(std::fs::read(out.join("dir/two.txt")).unwrap(), b"second");
         let meta = std::fs::metadata(out.join("one.bin")).unwrap();
-        let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
-        if format == ArchiveVersion::Rar50 { assert!(mtime.as_secs().abs_diff(1_600_000_000) <= 2, "{format:?} {}", mtime.as_secs()); }
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        if format == ArchiveVersion::Rar50 {
+            assert!(
+                mtime.as_secs().abs_diff(1_600_000_000) <= 2,
+                "{format:?} {}",
+                mtime.as_secs()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -133,12 +170,21 @@ fn skipping_then_extracting_later_member_works_when_solid() {
     unsafe {
         let (h, _) = open(&arc, RAR_OM_EXTRACT);
         header_skipping_services(h).unwrap();
-        assert_eq!(RARProcessFile(h, RAR_SKIP, std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        assert_eq!(
+            RARProcessFile(h, RAR_SKIP, std::ptr::null_mut(), std::ptr::null_mut()),
+            0
+        );
         header_skipping_services(h).unwrap();
-        assert_eq!(RARProcessFile(h, RAR_EXTRACT, out.as_ptr() as *mut _, std::ptr::null_mut()), 0);
+        assert_eq!(
+            RARProcessFile(h, RAR_EXTRACT, out.as_ptr() as *mut _, std::ptr::null_mut()),
+            0
+        );
         RARCloseArchive(h);
     }
-    assert_eq!(std::fs::read(dir.join("out/dir/two.txt")).unwrap(), b"second");
+    assert_eq!(
+        std::fs::read(dir.join("out/dir/two.txt")).unwrap(),
+        b"second"
+    );
     assert!(!dir.join("out/one.bin").exists());
 }
 
@@ -149,7 +195,11 @@ fn passwords() {
     std::fs::write(&arc, build(ArchiveVersion::Rar50, false, Some(b"pw"))).unwrap();
     let out = CString::new(dir.join("out").to_str().unwrap()).unwrap();
     unsafe {
-        for (pw, expected) in [("pw", 0), ("nope", ERAR_BAD_PASSWORD), ("", ERAR_MISSING_PASSWORD)] {
+        for (pw, expected) in [
+            ("pw", 0),
+            ("nope", ERAR_BAD_PASSWORD),
+            ("", ERAR_MISSING_PASSWORD),
+        ] {
             let (h, res) = open(&arc, RAR_OM_EXTRACT);
             assert_eq!(res, 0);
             let pw = CString::new(pw).unwrap();
@@ -171,8 +221,13 @@ fn encrypted_headers_open_without_password() {
     let mut b = Builder::new(ArchiveVersion::Rar50)
         .password(Some(b"pw".to_vec()))
         .header_encryption(true);
-    b.add_bytes(b"one.bin".to_vec(), payload(), Some(rars::Timestamp::from_unix_seconds(1_600_000_000)), Some(0o100640))
-        .unwrap();
+    b.add_bytes(
+        b"one.bin".to_vec(),
+        payload(),
+        Some(rars::Timestamp::from_unix_seconds(1_600_000_000)),
+        Some(0o100640),
+    )
+    .unwrap();
     std::fs::write(&arc, b.to_bytes().unwrap()).unwrap();
 
     unsafe {
@@ -258,7 +313,10 @@ fn legacy_unix_symlink_is_reported_and_extracted() {
         let redir_type = hd.RedirType;
         assert_eq!(redir_type, 1);
         // Link payloads are consumed silently, as in libunrar.
-        assert_eq!(RARProcessFile(h, RAR_TEST, out_c.as_ptr() as *mut _, std::ptr::null_mut()), 0);
+        assert_eq!(
+            RARProcessFile(h, RAR_TEST, out_c.as_ptr() as *mut _, std::ptr::null_mut()),
+            0
+        );
         assert_eq!(chunks, 0);
         assert_eq!(RARCloseArchive(h), 0);
     }
@@ -266,11 +324,22 @@ fn legacy_unix_symlink_is_reported_and_extracted() {
         let (h, res) = open(&arc, RAR_OM_EXTRACT);
         assert_eq!(res, 0);
         header(h).unwrap();
-        assert_eq!(RARProcessFile(h, RAR_EXTRACT, out_c.as_ptr() as *mut _, std::ptr::null_mut()), 0);
+        assert_eq!(
+            RARProcessFile(
+                h,
+                RAR_EXTRACT,
+                out_c.as_ptr() as *mut _,
+                std::ptr::null_mut()
+            ),
+            0
+        );
         assert_eq!(RARCloseArchive(h), 0);
     }
     #[cfg(unix)]
-    assert_eq!(std::fs::read_link(out.join("link")).unwrap(), std::path::Path::new("target.txt"));
+    assert_eq!(
+        std::fs::read_link(out.join("link")).unwrap(),
+        std::path::Path::new("target.txt")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -296,7 +365,8 @@ fn service_headers_are_listed_and_skipped() {
     let mut b = Builder::new(ArchiveVersion::Rar50)
         .comment(Some(b"archive note".to_vec()))
         .recovery_percent(Some(5));
-    b.add_bytes(b"file.txt".to_vec(), b"payload".to_vec(), None, None).unwrap();
+    b.add_bytes(b"file.txt".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
     std::fs::write(&arc, b.to_bytes().unwrap()).unwrap();
 
     unsafe {
@@ -328,8 +398,12 @@ fn service_headers_are_listed_and_skipped() {
             );
         }
         assert_eq!(files, ["file.txt"]);
-        assert!(services.iter().any(|(name, size, _, _)| name == "CMT" && *size > 0));
-        assert!(services.iter().all(|(_, _, file_time, mtime)| *file_time == 0 && *mtime == 0));
+        assert!(services
+            .iter()
+            .any(|(name, size, _, _)| name == "CMT" && *size > 0));
+        assert!(services
+            .iter()
+            .all(|(_, _, file_time, mtime)| *file_time == 0 && *mtime == 0));
         assert_eq!(RARCloseArchive(h), 0);
     }
 
@@ -339,7 +413,10 @@ fn service_headers_are_listed_and_skipped() {
         assert_eq!(res, 0);
         let hd = header_skipping_services(h).unwrap();
         assert_eq!(name_of(&hd), "file.txt");
-        assert_eq!(RARProcessFile(h, RAR_EXTRACT, out.as_ptr() as *mut _, std::ptr::null_mut()), 0);
+        assert_eq!(
+            RARProcessFile(h, RAR_EXTRACT, out.as_ptr() as *mut _, std::ptr::null_mut()),
+            0
+        );
         assert_eq!(RARCloseArchive(h), 0);
     }
     assert_eq!(std::fs::read(dir.join("out/file.txt")).unwrap(), b"payload");
