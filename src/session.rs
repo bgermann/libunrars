@@ -133,6 +133,8 @@ pub struct Handle {
     pub process_data: PROCESSDATAPROC,
     archives: Vec<Archive>,
     headers: Vec<ArchiveMember>,
+    /// Parallel to `headers`: RAR 5 service blocks are listed but never extracted.
+    service: Vec<bool>,
     members: Vec<ArchiveMember>,
     worker_index: Vec<usize>,
     ordinal: Vec<Option<usize>>,
@@ -489,6 +491,7 @@ impl Handle {
             process_data: None,
             archives: Vec::new(),
             headers: Vec::new(),
+            service: Vec::new(),
             members: Vec::new(),
             worker_index: Vec::new(),
             ordinal: Vec::new(),
@@ -734,34 +737,46 @@ impl Handle {
 
     fn finish_loading(&mut self) {
         let mut volume_of = Vec::new();
-        let physical: Vec<ArchiveMember> = self
-            .archives
-            .iter()
-            .enumerate()
-            .flat_map(|(v, a)| {
-                a.members().map(move |m| (v, m))
-            })
-            .map(|(v, m)| {
-                volume_of.push(v);
-                m
-            })
-            .collect();
-        let flags: Vec<Option<u16>> = self
-            .archives
-            .iter()
-            .flat_map(|a| match a {
-                Archive::Rar15To40(x) => x
-                    .blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        rars::rar15_40::Block::File(f) => Some(Some(f.block.flags)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                other => other.members().map(|_| None).collect(),
-            })
-            .collect();
-        let flags = if flags.len() == physical.len() { flags } else { vec![None; physical.len()] };
+        let mut physical = Vec::new();
+        let mut service_flags = Vec::new();
+        let mut flags = Vec::new();
+        // rars keeps RAR 5 service blocks separate from file blocks. Listing
+        // has to see both, in archive order, while extraction still sees files
+        // only.
+        for (v, a) in self.archives.iter().enumerate() {
+            match a {
+                Archive::Rar50Plus(x) => {
+                    for block in &x.blocks {
+                        let (file, service) = match block {
+                            rars::rar50::Block::File(f) => (f, false),
+                            rars::rar50::Block::Service(f) => (f, true),
+                            _ => continue,
+                        };
+                        physical.push(rars::ArchiveMemberRef::Rar50Plus(file).to_owned());
+                        service_flags.push(service);
+                        flags.push(None);
+                        volume_of.push(v);
+                    }
+                }
+                Archive::Rar15To40(x) => {
+                    for block in &x.blocks {
+                        let rars::rar15_40::Block::File(file) = block else { continue };
+                        physical.push(rars::ArchiveMemberRef::Rar15To40(file).to_owned());
+                        service_flags.push(false);
+                        flags.push(Some(file.block.flags));
+                        volume_of.push(v);
+                    }
+                }
+                _ => {
+                    for m in a.members() {
+                        physical.push(m);
+                        service_flags.push(false);
+                        flags.push(None);
+                        volume_of.push(v);
+                    }
+                }
+            }
+        }
         // Like libunrar, list one header per split file unless asked for every fragment.
         let keep: Vec<bool> = physical
             .iter()
@@ -776,6 +791,8 @@ impl Handle {
             v.iter().zip(&keep).filter(|(_, k)| **k).map(|(m, _)| m.clone()).collect()
         };
         self.headers = pick(&physical);
+        self.service =
+            service_flags.iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| *s).collect();
         self.header_volume =
             volume_of.iter().zip(&keep).filter(|(_, k)| **k).map(|(v, _)| *v).collect();
         let list = self.open_mode == RAR_OM_LIST;
@@ -803,16 +820,27 @@ impl Handle {
         }
         self.legacy_flags =
             flags.iter().zip(&keep).filter(|(_, k)| **k).map(|(f, _)| *f).collect();
-        self.members = if self.open_mode == RAR_OM_EXTRACT && self.archives.len() > 1 {
-            rars::volume_members(&self.archives).unwrap_or_default()
-        } else {
-            self.headers.clone()
-        };
-        if self.members.len() != self.headers.len() {
-            self.members = self.headers.clone();
+        self.members = self.headers.clone();
+        if self.open_mode == RAR_OM_EXTRACT && self.archives.len() > 1 {
+            let files = rars::volume_members(&self.archives).unwrap_or_default();
+            let file_count = self.service.iter().filter(|&&s| !s).count();
+            if files.len() == file_count {
+                let mut files = files.into_iter();
+                for (member, &service) in self.members.iter_mut().zip(&self.service) {
+                    if !service {
+                        if let Some(next) = files.next() {
+                            *member = next;
+                        }
+                    }
+                }
+            }
         }
         self.solid = self.archives.iter().any(archive_solid)
-            || self.members.iter().any(|m| m.is_solid());
+            || self
+                .members
+                .iter()
+                .zip(&self.service)
+                .any(|(m, &service)| !service && m.is_solid());
         let mut ord = 0;
         self.worker_index.clear();
         self.ordinal = self
@@ -820,7 +848,7 @@ impl Handle {
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                if m.meta.is_redirection || m.meta.is_split_before {
+                if self.service[i] || m.meta.is_redirection || m.meta.is_split_before {
                     None
                 } else {
                     self.worker_index.push(i);
@@ -869,7 +897,11 @@ impl Handle {
         };
         self.notify_volumes(self.header_volume[self.cursor]);
         let m = &self.headers[self.cursor];
-        let header = make_header(m, self.legacy_flags.get(self.cursor).copied().flatten());
+        let header = make_header(
+            m,
+            self.legacy_flags.get(self.cursor).copied().flatten(),
+            self.service[self.cursor],
+        );
         self.current = Some(self.cursor);
         self.cursor += 1;
         Ok(header)
@@ -922,7 +954,9 @@ impl Handle {
             return ERAR_EOPEN;
         }
         self.notify_volumes(self.header_end_volume[idx]);
-        if !self.workable() {
+        // Service blocks have no worker-side member; consuming their header is
+        // enough, in both listing and extraction modes.
+        if self.service[idx] || !self.workable() {
             return ERAR_SUCCESS;
         }
         let member = self.members[idx].clone();
@@ -1303,23 +1337,25 @@ fn make_redirect(m: &ArchiveMember, dest: &Path) -> c_int {
     }
 }
 
-fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>) -> Header {
+fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>, service: bool) -> Header {
     let meta = &m.meta;
-    let mut flags = 0;
-    if meta.is_split_before {
-        flags |= RHDF_SPLITBEFORE;
-    }
-    if meta.is_split_after {
-        flags |= RHDF_SPLITAFTER;
+    let mut flags = if service { RHDF_SERVICE } else { 0 };
+    if !service {
+        if meta.is_split_before {
+            flags |= RHDF_SPLITBEFORE;
+        }
+        if meta.is_split_after {
+            flags |= RHDF_SPLITAFTER;
+        }
+        if m.is_solid() {
+            flags |= RHDF_SOLID;
+        }
+        if meta.is_directory {
+            flags |= RHDF_DIRECTORY;
+        }
     }
     if meta.is_encrypted {
         flags |= RHDF_ENCRYPTED;
-    }
-    if m.is_solid() {
-        flags |= RHDF_SOLID;
-    }
-    if meta.is_directory {
-        flags |= RHDF_DIRECTORY;
     }
     let mut name = meta.name.clone();
     if meta.family != ArchiveFamily::Rar50Plus {
@@ -1416,27 +1452,33 @@ fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>) -> Header {
                     }
                 }
             }
-            h.file_time = match meta.stored_modification_time() {
-                Some(StoredTimestamp::UnixSeconds(secs)) => dos_from_unix(i64::from(secs)),
-                _ => 0,
-            };
+            if !service {
+                h.file_time = match meta.stored_modification_time() {
+                    Some(StoredTimestamp::UnixSeconds(secs)) => dos_from_unix(i64::from(secs)),
+                    _ => 0,
+                };
+            }
             if let Some(r) = redirection {
                 h.redir_type = r.redirection_type as u32;
                 h.redir_name = r.target_name.clone();
                 h.dir_target = (r.flags & 1) as u32;
             }
-            if let Ok(times) = m.times() {
-                let ft = |x: Option<Timestamp>| {
-                    x.map_or(0, |x| filetime_from_unix_nanos(x.unix_nanoseconds()))
-                };
-                h.ctime = ft(times.created);
-                h.atime = ft(times.accessed);
+            if !service {
+                if let Ok(times) = m.times() {
+                    let ft = |x: Option<Timestamp>| {
+                        x.map_or(0, |x| filetime_from_unix_nanos(x.unix_nanoseconds()))
+                    };
+                    h.ctime = ft(times.created);
+                    h.atime = ft(times.accessed);
+                }
             }
         }
         _ => {}
     }
-    if let Some(t) = meta.modification_time() {
-        h.mtime = filetime_from_unix_nanos(t.unix_nanoseconds());
+    if !service {
+        if let Some(t) = meta.modification_time() {
+            h.mtime = filetime_from_unix_nanos(t.unix_nanoseconds());
+        }
     }
     h
 }

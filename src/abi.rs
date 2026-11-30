@@ -52,6 +52,7 @@ pub const RHDF_SPLITAFTER: u32 = 0x02;
 pub const RHDF_ENCRYPTED: u32 = 0x04;
 pub const RHDF_SOLID: u32 = 0x10;
 pub const RHDF_DIRECTORY: u32 = 0x20;
+pub const RHDF_SERVICE: u32 = 0x40;
 
 pub const ROADF_VOLUME: u32 = 0x0001;
 pub const ROADF_COMMENT: u32 = 0x0002;
