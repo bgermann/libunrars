@@ -41,6 +41,43 @@ pub fn filetime_from_unix_nanos(nanos: i128) -> u64 {
     (nanos / 100 + FILETIME_UNIX_EPOCH as i128).clamp(0, u64::MAX as i128) as u64
 }
 
+/// C `clock()` ticks per second: 1,000,000 (microseconds) on POSIX, where
+/// `clock()` measures process CPU time; 1,000 (milliseconds) on MSVCRT/UCRT,
+/// where `clock()` measures elapsed wall time rather than CPU time.
+#[cfg(not(windows))]
+const CLOCKS_PER_SEC: u64 = 1_000_000;
+#[cfg(windows)]
+const CLOCKS_PER_SEC: u64 = 1_000;
+
+/// Time in whole seconds, via the C runtime's `clock()`, the same clock
+/// libunrar's `MaxRuntime` uses. Returns 0 when the clock is unavailable.
+/// On POSIX this is CPU time (see `CLOCKS_PER_SEC`); on Windows it is
+/// wall-clock time, which libunrar's `GetProcessTimes`-based budget is not.
+pub fn cpu_seconds() -> u64 {
+    unsafe extern "C" {
+        /// `clock()` returns `clock_t`, a `long`; it is 64-bit on 64-bit POSIX
+        /// and 32-bit on Windows.
+        fn clock() -> std::os::raw::c_long;
+    }
+    // SAFETY: trivially safe; `clock()` takes no arguments.
+    let ticks = unsafe { clock() };
+    if ticks <= 0 {
+        0
+    } else {
+        (ticks as u64) / CLOCKS_PER_SEC
+    }
+}
+
+/// Starts a `MaxRuntime` budget (CPU seconds) only when a limit is set, so a
+/// zero limit leaves the watchdog disabled exactly like libunrar.
+pub fn cpu_seconds_if(max_runtime: u64) -> u64 {
+    if max_runtime > 0 {
+        cpu_seconds()
+    } else {
+        0
+    }
+}
+
 /// The decimal suffix of `s` and its base: `("file_", 12, 2)` for `"file_12"`.
 fn trailing_digits(s: &str) -> Option<(&str, u64, usize)> {
     let bytes = s.as_bytes();

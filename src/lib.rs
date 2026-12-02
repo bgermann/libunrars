@@ -261,9 +261,17 @@ pub unsafe extern "system" fn RAROpenArchiveEx(d: *mut RAROpenArchiveDataEx) -> 
         };
         let callback = addr_of!((*d).Callback).read_unaligned();
         let user = addr_of!((*d).UserData).read_unaligned();
+        // MaxAllocate is in MB and MaxRuntime in seconds;
+        // the runtime clock starts when the archive is opened, before parsing.
+        let max_allocate = u64::from(addr_of!((*d).MaxAllocate).read_unaligned()) << 20;
+        let max_runtime = u64::from(addr_of!((*d).MaxRuntime).read_unaligned());
+        let start_cpu = crate::util::cpu_seconds_if(max_runtime);
         match do_open(name, (*d).OpenMode, callback, user, (*d).OpFlags) {
             Ok(mut h) => {
                 h.max_disk_write = u64::from(addr_of!((*d).MaxDiskWrite).read_unaligned()) << 20;
+                h.max_allocate = max_allocate;
+                h.max_runtime = max_runtime;
+                h.start_cpu = start_cpu;
                 addr_of_mut!((*d).OpenResult).write_unaligned(0);
                 addr_of_mut!((*d).Flags).write_unaligned(h.open_flags());
                 if !(*d).CmtBufW.is_null() && (*d).CmtBufSize > 0 {

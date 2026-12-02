@@ -87,12 +87,49 @@ fn worker_main(
     archives: Vec<Archive>,
     password: Option<Vec<u8>>,
     solid: bool,
+    max_allocate: u64,
+    max_runtime: u64,
+    start_cpu: u64,
     ev_tx: Sender<Event>,
     cmd_rx: Receiver<Cmd>,
     ack_rx: Receiver<bool>,
 ) {
-    let options = ArchiveReadOptions::with_optional_password(password.as_deref())
+    let mut options = ArchiveReadOptions::with_optional_password(password.as_deref())
         .with_rar50_buffered_decode_limit(0);
+    if max_allocate > 0 {
+        options = options.with_max_reader_workspace_bytes(max_allocate);
+    }
+    // MaxRuntime is enforced the way libunrar enforces it: with the process
+    // CPU clock from open. rars has no wall-clock deadline, so a watch timer
+    // polls `clock()` and cancels the extraction once the budget is
+    // exhausted; rars then surfaces Error::Cancelled, which the caller maps
+    // to ERAR_USER_LIMIT. The timer token outlives the options (they borrow
+    // it) and the timer stops once the extraction returns.
+    let runtime_token = if max_runtime > 0 {
+        Some(rars::ReadCancellation::new())
+    } else {
+        None
+    };
+    let mut watchdog: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
+    if let Some(token) = &runtime_token {
+        options = options.with_cancellation(token);
+        let stop = Arc::new(AtomicBool::new(false));
+        let go = stop.clone();
+        let timer = token.clone();
+        if let Ok(join) = std::thread::Builder::new()
+            .name("unrars-timer".into())
+            .spawn(move || {
+                while !go.load(Ordering::Relaxed) {
+                    if crate::util::cpu_seconds().saturating_sub(start_cpu) >= max_runtime {
+                        timer.cancel();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+        {
+            watchdog = Some((stop, join));
+        }
+    }
     let ack_rx = Arc::new(Mutex::new(ack_rx));
     let ask = |ev_tx: &Sender<Event>| -> rars::Result<Cmd> {
         ev_tx
@@ -132,6 +169,10 @@ fn worker_main(
             })
         })
     };
+    if let Some((stop, join)) = watchdog {
+        stop.store(true, Ordering::Relaxed);
+        let _ = join.join();
+    }
     let _ = ev_tx.send(Event::Done(result));
 }
 
@@ -160,6 +201,17 @@ pub struct Handle {
     /// Cap on bytes written to disk by this handle; zero means unlimited.
     pub max_disk_write: u64,
     disk_written: u64,
+    /// Cap on reader workspace bytes; zero means unlimited. Maps to rars'
+    /// `max_reader_workspace_bytes` (decoder/model state and staging, not a
+    /// whole-process or dictionary budget).
+    pub max_allocate: u64,
+    /// Cap on total extraction CPU time in seconds; zero means unlimited.
+    pub max_runtime: u64,
+    /// `cpu_seconds()` when `max_runtime` was set at open, the budget start.
+    pub start_cpu: u64,
+    /// True once the `MaxRuntime` budget was exhausted; further operations
+    /// fail immediately with `ERAR_USER_LIMIT`.
+    runtime_exceeded: bool,
     cut_tail: bool,
     no_main: bool,
     deferred_open: bool,
@@ -527,6 +579,10 @@ impl Handle {
             poison: None,
             max_disk_write: 0,
             disk_written: 0,
+            max_allocate: 0,
+            max_runtime: 0,
+            start_cpu: 0,
+            runtime_exceeded: false,
             cut_tail: false,
             no_main: false,
             deferred_open: false,
@@ -787,6 +843,35 @@ impl Handle {
         }
     }
 
+    /// An extraction error observed by the worker, mapped to a DLL code and
+    /// remembering when the `MaxRuntime` budget was the cause (rars reports
+    /// a timer cancellation as `Error::Cancelled`).
+    fn limit_code(&mut self, e: &rars::Error) -> c_int {
+        if let Some(code) = budget_error(e, self.max_runtime, self.max_allocate) {
+            if self.max_runtime > 0 && e.kind() == rars::ErrorKind::Cancelled {
+                self.runtime_exceeded = true;
+            }
+            return code;
+        }
+        self.process_error(e)
+    }
+
+    /// Whether a RAR 5 member's dictionary size is within libunrar's default
+    /// 4 GiB ceiling, asking the `UCM_LARGEDICT` callback when it is not. Only
+    /// a callback that returns 1 grants the allocation; lacking a callback the
+    /// extraction is refused with `ERAR_LARGE_DICT`, exactly as libunrar does.
+    fn large_dict_allowed(&mut self, m: &ArchiveMember) -> bool {
+        let Some(cb) = self.callback else {
+            return false;
+        };
+        // P1/P2 are the required and limit dictionary sizes in KiB.
+        let dict_kb = (member_dict_bytes(m) / 1024).max(1) as LPARAM;
+        let limit_kb = (DEFAULT_DICT_LIMIT_BYTES / 1024) as LPARAM;
+        // SAFETY: the UCM_LARGEDICT message carries only integers; no buffer
+        // is involved, and `user_data` is the value the caller registered.
+        unsafe { cb(UCM_LARGEDICT, self.user_data, dict_kb, limit_kb) == 1 }
+    }
+
     fn notify_volumes(&mut self, upto: usize) {
         while self.notified < upto && self.notified + 1 < self.volume_paths.len() {
             self.notified += 1;
@@ -961,6 +1046,9 @@ impl Handle {
     }
 
     pub fn read_header(&mut self) -> Result<Header, c_int> {
+        if self.runtime_exceeded {
+            return Err(ERAR_USER_LIMIT);
+        }
         if let Some(code) = self.poison {
             return Err(code);
         }
@@ -1031,6 +1119,9 @@ impl Handle {
         let Some(idx) = self.current.take() else {
             return ERAR_UNKNOWN;
         };
+        if self.runtime_exceeded {
+            return ERAR_USER_LIMIT;
+        }
         if !(RAR_SKIP..=RAR_EXTRACT).contains(&op) {
             return ERAR_UNKNOWN;
         }
@@ -1050,6 +1141,16 @@ impl Handle {
             return ERAR_SUCCESS;
         }
         let member = self.members[idx].clone();
+        // RAR 5 dictionaries above libunrar's default 4 GiB ceiling need the
+        // caller's UCM_LARGEDICT grant before the decoder may touch them.
+        // A solid archive skips by decoding, so a skip of such a member needs
+        // the same gate; a non-solid skip never touches the payload.
+        if !member.meta.is_directory
+            && dict_gate_wanted(op, self.solid, member_dict_bytes(&member))
+            && !self.large_dict_allowed(&member)
+        {
+            return ERAR_LARGE_DICT;
+        }
         let dest = if op == RAR_EXTRACT {
             match dest_name {
                 Some(n) => path_of(n),
@@ -1214,10 +1315,25 @@ impl Handle {
         let archives = self.archives.clone();
         let password = self.password.clone();
         let solid = self.solid;
+        let max_allocate = self.max_allocate;
+        let max_runtime = self.max_runtime;
+        let start_cpu = self.start_cpu;
         let join = std::thread::Builder::new()
             .name("unrars-worker".into())
             .stack_size(16 << 20)
-            .spawn(move || worker_main(archives, password, solid, ev_tx, cmd_rx, ack_rx))
+            .spawn(move || {
+                worker_main(
+                    archives,
+                    password,
+                    solid,
+                    max_allocate,
+                    max_runtime,
+                    start_cpu,
+                    ev_tx,
+                    cmd_rx,
+                    ack_rx,
+                )
+            })
             .map_err(|_| ERAR_NO_MEMORY)?;
         self.worker = Some(Worker {
             cmd_tx,
@@ -1286,11 +1402,11 @@ impl Handle {
             Event::Done(r) => {
                 w.finished = true;
                 return Err(match r {
-                    Err(e) => self.process_error(&e),
+                    Err(e) => self.limit_code(&e),
                     Ok(()) => ERAR_BAD_DATA,
                 });
             }
-            Event::Failed(e) => return Err(self.process_error(&e)),
+            Event::Failed(e) => return Err(self.limit_code(&e)),
             // The worker always announces a member before streaming its
             // chunks, so a chunk cannot arrive as the first event.
             Event::Chunk(_) => return Err(ERAR_UNKNOWN),
@@ -1352,13 +1468,17 @@ impl Handle {
                     return self.flush_block(sink);
                 }
                 Event::Failed(e) => {
-                    return Err(self.abort_code.unwrap_or_else(|| self.process_error(&e)))
+                    let code = self.abort_code.unwrap_or_else(|| self.limit_code(&e));
+                    return Err(code);
                 }
                 Event::Done(r) => {
                     let w = self.worker_mut()?;
                     w.finished = true;
-                    r.map_err(|e| self.abort_code.unwrap_or_else(|| self.process_error(&e)))?;
-                    return self.flush_block(sink);
+                    let code = match r {
+                        Err(e) => self.abort_code.unwrap_or_else(|| self.limit_code(&e)),
+                        Ok(()) => return self.flush_block(sink),
+                    };
+                    return Err(code);
                 }
             }
         }
@@ -1498,6 +1618,68 @@ fn make_redirect(m: &ArchiveMember, dest: &Path) -> c_int {
     }
 }
 
+/// libunrar 7.x refuses RAR 5 dictionaries above this ceiling unless the
+/// `UCM_LARGEDICT` callback grants them. RAROpenArchiveDataEx has no
+/// `MaxDictSize` field to raise the limit, so it stays at the 4 GiB default.
+const DEFAULT_DICT_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// A RAR 5 member's declared dictionary size, in KiB (the value libunrar
+/// reports in `DictSize`). Mirrors rars' decoding of the compression-info
+/// field: v0 dictionaries are `128 KiB << power` (power capped at 15), while
+/// RAR 7 (v1) dictionaries are `(fraction + 32) << (power + 12)` bytes.
+fn dict_kb(compression_info: u64) -> u64 {
+    let version = (compression_info & 0x3f) as u8;
+    let power = ((compression_info >> 10) & 0x1f) as u8;
+    let fraction = ((compression_info >> 15) & 0x1f) as u8;
+    if version == 0 {
+        128_u64 << power
+    } else {
+        // (fraction + 32) << (power + 12) bytes, in KiB.
+        u64::from(fraction + 32) << (u32::from(power) + 2)
+    }
+}
+
+/// A RAR 5 member's declared dictionary size in bytes.
+fn member_dict_bytes(m: &ArchiveMember) -> u64 {
+    let ArchiveMemberDetail::Rar50Plus {
+        compression_info, ..
+    } = &m.detail
+    else {
+        return 0;
+    };
+    dict_kb(*compression_info).saturating_mul(1024)
+}
+
+/// Whether the operation will decode `op` on a member: extracting and testing
+/// always do, and only a solid archive decodes a skipped member.
+fn decodes_member(op: c_int, solid: bool) -> bool {
+    match op {
+        RAR_EXTRACT | RAR_TEST => true,
+        RAR_SKIP if solid => true,
+        _ => false,
+    }
+}
+
+/// Whether `op` on a solid/non-solid archive would need the `UCM_LARGEDICT`
+/// grant for a member whose declared dictionary is `dict_bytes`.
+fn dict_gate_wanted(op: c_int, solid: bool, dict_bytes: u64) -> bool {
+    decodes_member(op, solid) && dict_bytes > DEFAULT_DICT_LIMIT_BYTES
+}
+
+/// The `ERAR_USER_LIMIT` code for an exceeded caller budget, when the error
+/// matches one: a `MaxRuntime` CPU budget shows up as rars' cancellations, and
+/// a `MaxAllocate` workspace budget as its memory error. `None` means the
+/// error describes something else.
+fn budget_error(e: &rars::Error, max_runtime: u64, max_allocate: u64) -> Option<c_int> {
+    if max_runtime > 0 && e.kind() == rars::ErrorKind::Cancelled {
+        return Some(ERAR_USER_LIMIT);
+    }
+    if max_allocate > 0 && matches!(e, rars::Error::MemoryLimitExceeded { .. }) {
+        return Some(ERAR_USER_LIMIT);
+    }
+    None
+}
+
 fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>, service: bool) -> Header {
     let meta = &m.meta;
     let mut flags = if service { RHDF_SERVICE } else { 0 };
@@ -1611,9 +1793,7 @@ fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>, service: bool) -> H
                 v => 50 + 20 * v as u32,
             };
             if !meta.is_directory {
-                let base = 128u64 << ((ci >> 10) & 0xf);
-                let size = base + base / 32 * ((ci >> 15) & 0x1f);
-                h.dict_kb = size as u32;
+                h.dict_kb = dict_kb(*ci) as u32;
             }
             h.crc = crc32.unwrap_or(0);
             match hash {
@@ -1658,4 +1838,82 @@ fn make_header(m: &ArchiveMember, legacy_flags: Option<u16>, service: bool) -> H
         }
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encodes a RAR 5 compression-info field for the given algorithm version,
+    /// dictionary power and (v1) fraction.
+    fn comp_info(version: u8, power: u8, fraction: u8) -> u64 {
+        u64::from(version) | (u64::from(power) << 10) | (u64::from(fraction) << 15)
+    }
+
+    /// rars' own dictionary-size decoding for v0/v1, in KiB.
+    fn rars_dict_kb(version: u8, power: u8, fraction: u8) -> u64 {
+        if version == 0 {
+            ((128 * 1024_u64) << power) / 1024
+        } else {
+            ((u64::from(fraction) + 32) << (u32::from(power) + 12)) / 1024
+        }
+    }
+
+    #[test]
+    fn dict_kb_matches_rars() {
+        for &(v, p, f) in &[
+            (0, 0u8, 0u8),
+            (0, 4, 0),
+            (1, 0, 0),
+            (1, 1, 1),
+            (1, 8, 5),
+            (1, 15, 0),
+            (1, 20, 0),
+            (1, 31, 31),
+        ] {
+            let got = dict_kb(comp_info(v, p, f));
+            let want = rars_dict_kb(v, p, f);
+            assert_eq!(got, want, "ci v{v} p{p} f{f}");
+        }
+        // The default 4 GiB ceiling in KiB, and a 128 GiB declared dictionary.
+        assert_eq!(DEFAULT_DICT_LIMIT_BYTES / 1024, 4 * 1024 * 1024);
+        assert!(dict_kb(comp_info(1, 20, 0)) * 1024 > DEFAULT_DICT_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn dict_gate_fires_only_when_decoding_over_the_limit() {
+        const BIG: u64 = DEFAULT_DICT_LIMIT_BYTES + 1;
+        const OK: u64 = DEFAULT_DICT_LIMIT_BYTES;
+        // Extracting and testing decode; solid skips decode; listing skips do not.
+        assert!(dict_gate_wanted(RAR_EXTRACT, false, BIG));
+        assert!(dict_gate_wanted(RAR_TEST, false, BIG));
+        assert!(dict_gate_wanted(RAR_SKIP, true, BIG));
+        assert!(!dict_gate_wanted(RAR_SKIP, false, BIG));
+        // Exactly at the ceiling is allowed without a prompt.
+        assert!(!dict_gate_wanted(RAR_EXTRACT, false, OK));
+        assert!(!dict_gate_wanted(RAR_EXTRACT, false, OK - 1));
+    }
+
+    #[test]
+    fn budget_errors_map_to_user_limit() {
+        // A cancelled extraction is a MaxRuntime budget hit, and only then.
+        let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50);
+        b.add_bytes(b"f".to_vec(), b"x".to_vec(), None, None)
+            .unwrap();
+        let bytes = b.to_bytes().unwrap();
+        let archive = rars::ArchiveReader::read_owned(bytes).unwrap();
+        let token = rars::ReadCancellation::new();
+        token.cancel();
+        let err = archive
+            .extract_to_with_options(
+                rars::ArchiveReadOptions::new().with_cancellation(&token),
+                |_| Ok(Box::new(std::io::sink())),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), rars::ErrorKind::Cancelled);
+        assert_eq!(budget_error(&err, 1, 0), Some(crate::abi::ERAR_USER_LIMIT));
+        assert_eq!(budget_error(&err, 0, 0), None);
+        // Without a MaxRuntime budget a cancellation is an ordinary error.
+        assert_eq!(budget_error(&err, 0, 1), None);
+    }
 }

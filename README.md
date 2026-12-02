@@ -32,7 +32,8 @@ dependency on `libunrar.so.5`.
 - Truncated archives, corrupt headers, middle-volume opens and `MaxDiskWrite` follow libunrar's observed behaviour.
 - On corrupt compressed data, the byte counts reported to the data callback (and `KEEPBROKEN` partial output) can differ, because rars' decoders flush at different granularity.
 - A wrong password on RAR 2.9/3.x archives delivers no data callbacks (libunrar delivers some garbage).
-- `UCM_LARGEDICT`, `MaxAllocate`, `MaxRuntime` and `MarkOfTheWeb` are ignored.
+- `MaxAllocate` bounds rars' reader workspace via `max_reader_workspace_bytes` rather than a whole-process allocation allowance; a budget hit reports `ERAR_USER_LIMIT`.
+- `MarkOfTheWeb` is ignored: rars has no equivalent for the Windows `Zone.Identifier` alternate data stream propagation libunrar performs.
 
 ## Windows
 

@@ -53,6 +53,44 @@ unsafe fn open_with_flags(path: &std::path::Path, mode: u32) -> (*mut c_void, u3
     (h, d.OpenResult, d.Flags)
 }
 
+unsafe fn open_cb(
+    path: &std::path::Path,
+    mode: u32,
+    cb: UNRARCALLBACK,
+    user_data: LPARAM,
+) -> (*mut c_void, u32) {
+    let name = CString::new(path.to_str().unwrap()).unwrap();
+    let mut d: RAROpenArchiveDataEx = std::mem::zeroed();
+    d.ArcName = name.as_ptr() as *mut c_char;
+    d.OpenMode = mode;
+    d.Callback = cb;
+    d.UserData = user_data;
+    let h = RAROpenArchiveEx(&mut d);
+    (h, d.OpenResult)
+}
+
+unsafe fn open_with_limits(
+    path: &std::path::Path,
+    mode: u32,
+    max_disk: u32,
+    max_alloc: u32,
+    max_runtime: u32,
+    cb: UNRARCALLBACK,
+    user_data: LPARAM,
+) -> (*mut c_void, u32) {
+    let name = CString::new(path.to_str().unwrap()).unwrap();
+    let mut d: RAROpenArchiveDataEx = std::mem::zeroed();
+    d.ArcName = name.as_ptr() as *mut c_char;
+    d.OpenMode = mode;
+    d.MaxDiskWrite = max_disk;
+    d.MaxAllocate = max_alloc;
+    d.MaxRuntime = max_runtime;
+    d.Callback = cb;
+    d.UserData = user_data;
+    let h = RAROpenArchiveEx(&mut d);
+    (h, d.OpenResult)
+}
+
 unsafe fn header(h: *mut c_void) -> Result<Box<RARHeaderDataEx>, i32> {
     let mut hd: Box<RARHeaderDataEx> = Box::new(std::mem::zeroed());
     match RARReadHeaderEx(h, &mut *hd) {
@@ -420,5 +458,251 @@ fn service_headers_are_listed_and_skipped() {
         assert_eq!(RARCloseArchive(h), 0);
     }
     assert_eq!(std::fs::read(dir.join("out/file.txt")).unwrap(), b"payload");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_dictionary_under_limit_is_not_prompted() {
+    unsafe extern "system" fn spy(msg: u32, ud: isize, _p1: isize, _p2: isize) -> i32 {
+        if msg == UCM_LARGEDICT {
+            *(ud as *mut i32) += 1;
+        }
+        1
+    }
+    let dir = scratch("dict-ok");
+    let arc = dir.join("a.rar");
+    let data: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+    let mut b = Builder::new(ArchiveVersion::Rar50).dictionary_size(Some(2 * 1024 * 1024));
+    b.add_bytes(b"one.bin".to_vec(), data, None, None).unwrap();
+    std::fs::write(&arc, b.to_bytes().unwrap()).unwrap();
+
+    unsafe {
+        let mut prompted = 0i32;
+        let (h, res) = open_cb(
+            &arc,
+            RAR_OM_EXTRACT,
+            Some(spy),
+            &mut prompted as *mut i32 as isize,
+        );
+        assert_eq!(res, 0);
+        let hd = header_skipping_services(h).unwrap();
+        let dict_kb = hd.DictSize;
+        assert_eq!(dict_kb, 2048);
+        assert_eq!(
+            RARProcessFile(h, RAR_TEST, std::ptr::null_mut(), std::ptr::null_mut()),
+            0
+        );
+        RARCloseArchive(h);
+        // A 2 MiB dictionary is far below the 4 GiB ceiling: no prompt.
+        assert_eq!(prompted, 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A RAR 7 archive whose member declares a 5 GiB dictionary; storage level
+/// keeps the writer's memory footprint negligible.
+fn build_big_dict() -> Vec<u8> {
+    use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions};
+    use rars::{EntrySource, FeatureSet};
+    let writer = Rar50Writer::new(
+        WriterOptions::new(ArchiveVersion::Rar70, FeatureSet::default())
+            .with_dictionary_size(5 * 1024 * 1024 * 1024)
+            .with_compression_level(0),
+    );
+    let writer = writer.entry(ArchiveEntry::new(
+        b"tiny.txt".to_vec(),
+        EntrySource::from_bytes(b"hello".to_vec()),
+    ));
+    writer.finish().unwrap()
+}
+
+#[test]
+fn large_dictionary_over_limit_prompts_via_callback() {
+    unsafe extern "system" fn refuse_cb(msg: u32, ud: isize, p1: isize, p2: isize) -> i32 {
+        if msg == UCM_LARGEDICT {
+            // Record (seen, p1, p2) and refuse the allocation.
+            let s = &mut *(ud as *mut (i32, isize, isize));
+            s.0 += 1;
+            s.1 = p1;
+            s.2 = p2;
+        }
+        0
+    }
+    unsafe extern "system" fn grant_cb(msg: u32, ud: isize, _p1: isize, _p2: isize) -> i32 {
+        if msg == UCM_LARGEDICT {
+            *(ud as *mut i32) += 1;
+        }
+        1
+    }
+    let dir = scratch("bigdict");
+    let arc = dir.join("a.rar");
+    std::fs::write(&arc, build_big_dict()).unwrap();
+
+    unsafe {
+        // A callback that refuses must be consulted (with P1/P2 in KiB) and
+        // the extraction refused with ERAR_LARGE_DICT.
+        let mut state = (0i32, 0isize, 0isize);
+        let (h, res) = open_cb(
+            &arc,
+            RAR_OM_EXTRACT,
+            Some(refuse_cb),
+            &mut state as *mut (i32, isize, isize) as isize,
+        );
+        assert_eq!(res, 0);
+        header_skipping_services(h).unwrap();
+        assert_eq!(
+            RARProcessFile(h, RAR_TEST, std::ptr::null_mut(), std::ptr::null_mut()),
+            ERAR_LARGE_DICT
+        );
+        RARCloseArchive(h);
+        assert_eq!(state, (1, 5 * 1024 * 1024, 4 * 1024 * 1024));
+    }
+
+    let out2 = dir.join("out2");
+    let out2_c = CString::new(out2.to_str().unwrap()).unwrap();
+    unsafe {
+        // A callback that grants lets the extraction proceed, once.
+        let mut prompted = 0i32;
+        let (h, res) = open_cb(
+            &arc,
+            RAR_OM_EXTRACT,
+            Some(grant_cb),
+            &mut prompted as *mut i32 as isize,
+        );
+        assert_eq!(res, 0);
+        header_skipping_services(h).unwrap();
+        assert_eq!(
+            RARProcessFile(
+                h,
+                RAR_EXTRACT,
+                out2_c.as_ptr() as *mut _,
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        RARCloseArchive(h);
+        assert_eq!(prompted, 1);
+    }
+    assert_eq!(std::fs::read(out2.join("tiny.txt")).unwrap(), b"hello");
+
+    unsafe {
+        // Without any callback the extraction is refused outright.
+        let (h, res) = open(&arc, RAR_OM_EXTRACT);
+        assert_eq!(res, 0);
+        header_skipping_services(h).unwrap();
+        assert_eq!(
+            RARProcessFile(h, RAR_TEST, std::ptr::null_mut(), std::ptr::null_mut()),
+            ERAR_LARGE_DICT
+        );
+        RARCloseArchive(h);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A member whose decoded size is large enough to exercise several extraction
+/// steps; periodic data keeps the writer fast.
+fn build_jumbo() -> Vec<u8> {
+    let data: Vec<u8> = (0..12_000_000u32).map(|i| (i % 251) as u8).collect();
+    let mut b = Builder::new(ArchiveVersion::Rar50);
+    b.add_bytes(b"big.bin".to_vec(), data, None, None).unwrap();
+    b.to_bytes().unwrap()
+}
+
+#[test]
+fn max_allocate_bounds_reader_workspace() {
+    let dir = scratch("max-alloc");
+    let arc = dir.join("a.rar");
+    std::fs::write(&arc, build_jumbo()).unwrap();
+    unsafe {
+        // A 1 MiB workspace budget is too small for this 12 MiB member under
+        // rars' streaming decoder, so the request fails with a user limit.
+        let (h, res) = open_with_limits(&arc, RAR_OM_EXTRACT, 0, 1, 0, None, 0);
+        assert_eq!(res, 0);
+        header_skipping_services(h).unwrap();
+        assert_eq!(
+            RARProcessFile(h, RAR_TEST, std::ptr::null_mut(), std::ptr::null_mut()),
+            ERAR_USER_LIMIT
+        );
+        RARCloseArchive(h);
+
+        // A roomy budget (and unlimited) both extract the same archive fine.
+        for mb in [64u32, 0u32] {
+            let dir2 = scratch(&format!("max-alloc-{mb}"));
+            let (h, res) = open_with_limits(&arc, RAR_OM_EXTRACT, 0, mb, 0, None, 0);
+            assert_eq!(res, 0);
+            header_skipping_services(h).unwrap();
+            let out_c = CString::new(dir2.join("out").to_str().unwrap()).unwrap();
+            assert_eq!(
+                RARProcessFile(
+                    h,
+                    RAR_EXTRACT,
+                    out_c.as_ptr() as *mut _,
+                    std::ptr::null_mut()
+                ),
+                0,
+                "budget {mb} MiB"
+            );
+            RARCloseArchive(h);
+            assert_eq!(
+                std::fs::read(dir2.join("out/big.bin")).unwrap().len(),
+                12_000_000,
+                "budget {mb} MiB"
+            );
+            let _ = std::fs::remove_dir_all(&dir2);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn max_runtime_aborts_extraction() {
+    unsafe extern "system" fn burn_cb(msg: u32, _ud: isize, _p1: isize, _p2: isize) -> i32 {
+        if msg == UCM_PROCESSDATA {
+            // Consume CPU (not merely wall time) so the process clock advances;
+            // the MaxRuntime timer watches that clock, exactly like libunrar.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            let mut x = 0u64;
+            while std::time::Instant::now() < deadline {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                std::hint::black_box(x);
+            }
+        }
+        1
+    }
+    let dir = scratch("max-runtime");
+    let arc = dir.join("a.rar");
+    std::fs::write(&arc, build_jumbo()).unwrap();
+    unsafe {
+        let (h, res) = open_with_limits(&arc, RAR_OM_EXTRACT, 0, 0, 1, Some(burn_cb), 0);
+        assert_eq!(res, 0);
+        header_skipping_services(h).unwrap();
+        // The callback burns ~300 ms of CPU per chunk, so the 1 s budget is
+        // reliably exhausted while the 12 MiB member decodes.
+        let code = RARProcessFile(h, RAR_TEST, std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(code as i32, ERAR_USER_LIMIT);
+        // Once the budget is exhausted every further call fails immediately.
+        assert_eq!(header(h).err(), Some(ERAR_USER_LIMIT));
+        RARCloseArchive(h);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn max_runtime_with_room_to_spare_succeeds() {
+    let dir = scratch("max-runtime-ok");
+    let arc = dir.join("a.rar");
+    std::fs::write(&arc, build(ArchiveVersion::Rar50, false, None)).unwrap();
+    unsafe {
+        let (h, res) = open_with_limits(&arc, RAR_OM_EXTRACT, 0, 0, 60, None, 0);
+        assert_eq!(res, 0);
+        header_skipping_services(h).unwrap();
+        assert_eq!(
+            RARProcessFile(h, RAR_TEST, std::ptr::null_mut(), std::ptr::null_mut()),
+            0
+        );
+        RARCloseArchive(h);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
