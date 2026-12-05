@@ -125,10 +125,32 @@ unsafe fn header_skipping_services(h: *mut c_void) -> Result<Box<RARHeaderDataEx
 
 #[test]
 fn struct_layout_matches_libunrar() {
-    assert_eq!(size_of::<RARHeaderData>(), 576);
-    assert_eq!(size_of::<RARHeaderDataEx>(), 14340);
-    assert_eq!(size_of::<RAROpenArchiveData>(), 36);
-    assert_eq!(size_of::<RAROpenArchiveDataEx>(), 176);
+    // These are packed (`#pragma pack(1)`) layouts, so each size is a pure
+    // function of the field counts, the pointer size and the `wchar` width,
+    // mirroring `debian/dll.hpp`. Hardcoding the 64-bit numbers would fail on
+    // i386, where every pointer-sized field (including `Callback` and
+    // `UserData`) shrinks by four bytes; on 64-bit these formulas reproduce
+    // 576 / 14340 / 36 / 176.
+    let ptr = size_of::<*const c_char>();
+    let wchar = size_of::<wchar>();
+
+    // RARHeaderData: two 260-byte names, nine u32 fields, `CmtBuf` pointer,
+    // then three trailing u32 fields.
+    assert_eq!(size_of::<RARHeaderData>(), 260 * 2 + 9 * 4 + ptr + 3 * 4);
+
+    // RARHeaderDataEx: two narrow and two wide 1024-unit names, 27 u32
+    // fields, a 32-byte hash, four pointers, and a 982-entry u32 tail.
+    assert_eq!(
+        size_of::<RARHeaderDataEx>(),
+        1024 * 2 * (1 + wchar) + 27 * 4 + 32 + 4 * ptr + 982 * 4
+    );
+
+    // RAROpenArchiveData: two pointers and five u32 fields.
+    assert_eq!(size_of::<RAROpenArchiveData>(), 2 * ptr + 5 * 4);
+
+    // RAROpenArchiveDataEx: seven pointer-sized fields plus ten u32 fields
+    // and a 20-entry u32 tail.
+    assert_eq!(size_of::<RAROpenArchiveDataEx>(), 7 * ptr + 10 * 4 + 20 * 4);
 }
 
 #[test]
