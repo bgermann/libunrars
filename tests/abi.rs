@@ -523,6 +523,11 @@ fn large_dictionary_under_limit_is_not_prompted() {
 
 /// A RAR 7 archive whose member declares a 5 GiB dictionary; storage level
 /// keeps the writer's memory footprint negligible.
+///
+/// The whole scenario only exists on 64-bit targets: a dictionary that large
+/// (any value over the 4 GiB gate) cannot be represented or decoded in a
+/// 32-bit address space, so there is no 32-bit meaning to test.
+#[cfg(target_pointer_width = "64")]
 fn build_big_dict() -> Vec<u8> {
     use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions};
     use rars::{EntrySource, FeatureSet};
@@ -538,6 +543,9 @@ fn build_big_dict() -> Vec<u8> {
     writer.finish().unwrap()
 }
 
+/// See `build_big_dict`: only 64-bit targets can build (and later decode) an
+/// archive whose dictionary exceeds this platform's address space.
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn large_dictionary_over_limit_prompts_via_callback() {
     unsafe extern "system" fn refuse_cb(msg: u32, ud: isize, p1: isize, p2: isize) -> i32 {
