@@ -95,7 +95,7 @@ fn worker_main(
     ack_rx: Receiver<bool>,
 ) {
     let mut options = ArchiveReadOptions::with_optional_password(password.as_deref())
-        .with_rar50_buffered_decode_limit(0);
+        .with_max_rar50_buffered_member_bytes(0);
     if max_allocate > 0 {
         options = options.with_max_reader_workspace_bytes(max_allocate);
     }
@@ -209,6 +209,10 @@ pub struct Handle {
     pub max_runtime: u64,
     /// `cpu_seconds()` when `max_runtime` was set at open, the budget start.
     pub start_cpu: u64,
+    /// The source archive's Mark of the Web stamp content, read from its file
+    /// at open; `None` when it has none or the platform has no such mark.
+    /// Returned to the caller and stamped on each file this handle extracts.
+    pub motw: Option<Vec<u8>>,
     /// True once the `MaxRuntime` budget was exhausted; further operations
     /// fail immediately with `ERAR_USER_LIMIT`.
     runtime_exceeded: bool,
@@ -556,6 +560,9 @@ impl Handle {
         if mode > RAR_OM_LIST_INCSPLIT {
             return Err(ERAR_UNKNOWN);
         }
+        // The Mark of the Web lives on the archive's own file, so it is read
+        // before parsing, even when encrypted headers defer the open.
+        let motw = crate::motw::zone_of(&path_of(&name));
         let mut h = Handle {
             arc_name: name,
             open_mode: mode,
@@ -582,6 +589,7 @@ impl Handle {
             max_allocate: 0,
             max_runtime: 0,
             start_cpu: 0,
+            motw,
             runtime_exceeded: false,
             cut_tail: false,
             no_main: false,
@@ -1226,7 +1234,17 @@ impl Handle {
                 }
             }
             match std::fs::File::create(&dest) {
-                Ok(f) => out = Some(BufWriter::with_capacity(1 << 16, f)),
+                Ok(f) => {
+                    // Stamp the Mark of the Web as the file is created, before
+                    // anything is written to it: the file is never anywhere
+                    // unmarked, even when a later member fails and the file is
+                    // kept by KEEPBROKEN, and the stamp, itself a write to the
+                    // file, lands before its time is restored.
+                    if let Some(content) = self.motw.as_deref() {
+                        crate::motw::stamp(&dest, content);
+                    }
+                    out = Some(BufWriter::with_capacity(1 << 16, f));
+                }
                 Err(_) => {
                     let _ = self.sync(idx, Cmd::Skip, None);
                     return ERAR_ECREATE;

@@ -33,7 +33,6 @@ dependency on `libunrar.so.5`.
 - On corrupt compressed data, the byte counts reported to the data callback (and `KEEPBROKEN` partial output) can differ, because rars' decoders flush at different granularity.
 - A wrong password on RAR 2.9/3.x archives delivers no data callbacks (libunrar delivers some garbage).
 - `MaxAllocate` bounds rars' reader workspace via `max_reader_workspace_bytes` rather than a whole-process allocation allowance; a budget hit reports `ERAR_USER_LIMIT`.
-- `MarkOfTheWeb` is ignored: rars has no equivalent for the Windows `Zone.Identifier` alternate data stream propagation libunrar performs.
 
 ## Windows
 
@@ -43,3 +42,11 @@ exports and callbacks use the `system` calling convention (`__stdcall` on
 exports are undecorated (`--kill-at`). Narrow (`char *`) strings are treated as
 UTF-8 rather than the ANSI code page. Both DLLs link with MinGW-w64 and were exercised under Wine
 (open, list, extract to UTF-16 paths, callbacks) on 64-bit and 32-bit.
+
+The archive's `Zone.Identifier` alternate data stream is read at open,
+its security zone alone is returned in `RAROpenArchiveDataEx.MarkOfTheWeb`
+(empty when the archive has no mark),
+and the same zone is stamped on each file `RARProcessFile` extracts, as the file
+is created and before anything is written to it. Only the zone is carried, as
+WinRAR 7.10 and later do; the download URLs recorded beside it are not.
+Elsewhere there are no alternate data streams, so the mark is a no-op there.

@@ -6,6 +6,7 @@
 //! validity of the raw pointers it touches.
 
 pub mod abi;
+mod motw;
 mod session;
 mod util;
 
@@ -91,6 +92,25 @@ unsafe fn put_wide(dst: *mut wchar, cap: usize, src: &[u8]) {
         }
     }
     dst.add(n).write(0);
+}
+
+/// Most wide units a `RAROpenArchiveDataEx.MarkOfTheWeb` output buffer can
+/// hold. The field carries no size, so the caller must allocate at least this
+/// many; the archive's mark, the security zone alone, is far shorter.
+const MARK_OF_THE_WEB_CAP: usize = 512;
+
+/// Writes the archive's Mark of the Web into the caller's `MarkOfTheWeb`
+/// buffer as a NUL-terminated wide string, truncated at `cap` units; a buffer
+/// for an unmarked archive gets an empty string.
+///
+/// # Safety
+/// `buf` must point to a writable buffer of at least `cap` wide units and
+/// `cap` must be non-zero.
+unsafe fn put_mark(buf: *mut wchar, cap: usize, content: Option<&[u8]>) {
+    match content {
+        Some(content) => put_wide(buf, cap, content),
+        None => buf.write(0),
+    }
 }
 
 // RAR 3.x stores Unicode comments as UTF-16LE without a marker, so detect
@@ -274,6 +294,14 @@ pub unsafe extern "system" fn RAROpenArchiveEx(d: *mut RAROpenArchiveDataEx) -> 
                 h.start_cpu = start_cpu;
                 addr_of_mut!((*d).OpenResult).write_unaligned(0);
                 addr_of_mut!((*d).Flags).write_unaligned(h.open_flags());
+                // The archive's Mark of the Web, when the caller wants it: the
+                // buffer holds the security zone alone, or an empty string.
+                let mark = addr_of!((*d).MarkOfTheWeb).read_unaligned();
+                if !mark.is_null() {
+                    // SAFETY: the caller's `MarkOfTheWeb` buffer is agreed to
+                    // hold `MARK_OF_THE_WEB_CAP` wide units (see the constant).
+                    put_mark(mark, MARK_OF_THE_WEB_CAP, h.motw.as_deref());
+                }
                 if !(*d).CmtBufW.is_null() && (*d).CmtBufSize > 0 {
                     fill_comment_wide(
                         &h,

@@ -12,10 +12,10 @@ name = "unrars"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-rars = { version = "0.13", default-features = false, features = ["encryption"] }
+rars = { version = "0.13.3", default-features = false, features = ["encryption"] }
 
 [dev-dependencies]
-rars = { version = "0.13.2", features = ["write"] }
+rars = { version = "0.13.3", features = ["write"] }
 
 [profile.release]
 panic = "unwind"

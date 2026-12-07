@@ -736,3 +736,38 @@ fn max_runtime_with_room_to_spare_succeeds() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mark_of_the_web_buffer_is_filled_and_never_breaks_extraction() {
+    let dir = scratch("motw");
+    let arc = dir.join("a.rar");
+    std::fs::write(&arc, build(ArchiveVersion::Rar50, false, None)).unwrap();
+    // The caller's MarkOfTheWeb buffer is a plain wide string, written empty
+    // when the archive has no mark (there are no Zone.Identifier streams
+    // outside Windows). The plumbing is exercised on every platform.
+    let mut mark = vec![0xdead as wchar; 700];
+    let out = CString::new(dir.join("out").to_str().unwrap()).unwrap();
+    unsafe {
+        let name = CString::new(arc.to_str().unwrap()).unwrap();
+        let mut d: RAROpenArchiveDataEx = std::mem::zeroed();
+        d.ArcName = name.as_ptr() as *mut c_char;
+        d.OpenMode = RAR_OM_EXTRACT;
+        d.MarkOfTheWeb = mark.as_mut_ptr();
+        let h = RAROpenArchiveEx(&mut d);
+        assert_eq!(std::ptr::addr_of!(d.OpenResult).read_unaligned(), 0);
+        assert!(!h.is_null());
+        assert_eq!(
+            mark[0],
+            0 as wchar,
+            "an archive without a mark yields an empty string"
+        );
+        header_skipping_services(h).unwrap();
+        assert_eq!(
+            RARProcessFile(h, RAR_EXTRACT, out.as_ptr() as *mut _, std::ptr::null_mut()),
+            0
+        );
+        assert_eq!(RARCloseArchive(h), 0);
+    }
+    assert_eq!(std::fs::read(dir.join("out/one.bin")).unwrap(), payload());
+    let _ = std::fs::remove_dir_all(&dir);
+}
