@@ -334,8 +334,6 @@ fn processdata_callback_can_abort() {
 
 #[test]
 fn legacy_unix_symlink_is_reported_and_extracted() {
-    use rars::rar15_40::{write_stored_archive, StoredEntry, WriterOptions};
-
     unsafe extern "system" fn cb(msg: u32, ud: isize, _p1: isize, _p2: isize) -> i32 {
         if msg == UCM_PROCESSDATA {
             unsafe { *(ud as *mut u32) += 1 };
@@ -345,20 +343,12 @@ fn legacy_unix_symlink_is_reported_and_extracted() {
 
     let dir = scratch("legacy-link");
     let arc = dir.join("a.rar");
-    let entry = StoredEntry {
-        name: b"link",
-        data: b"target.txt",
-        file_time: 0,
-        file_attr: 0o120777,
-        host_os: 3,
-        password: None,
-        file_comment: None,
-    };
-    let bytes = write_stored_archive(
-        &[entry],
-        WriterOptions::new(ArchiveVersion::Rar40, rars::FeatureSet::store_only()),
-    )
-    .unwrap();
+    // A RAR 1.5-4.x Unix symbolic link is a stored member whose data is the
+    // target and whose attributes carry the link mode (0o120777).
+    let mut b = Builder::new(ArchiveVersion::Rar40).store(true);
+    b.add_unix_symlink(b"link".to_vec(), b"target.txt".to_vec(), false, None, Some(0o777))
+        .unwrap();
+    let bytes = b.to_bytes().unwrap();
     std::fs::write(&arc, bytes).unwrap();
 
     let out = dir.join("out");
